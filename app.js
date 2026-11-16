@@ -15,6 +15,7 @@ const BANK_TX_LABELS = {
   loan_in: 'Loan — money in',
   loan_out: 'Loan — money out',
   expense_out: 'Expense',
+  income_in: 'Income',
 };
 
 // Display-only — the authoritative currency list/order is Storage.CURRENCIES.
@@ -162,6 +163,7 @@ let editingBankId = null;
 let viewingBankId = null;
 let editingAssetId = null;
 let editingExpenseId = null;
+let editingIncomeId = null;
 let editingPlaceId = null;
 let editingCategoryId = null;
 let expenseBreakdownBy = 'placeId'; // 'placeId' | 'categoryId'
@@ -170,7 +172,7 @@ let expenseBreakdownBy = 'placeId'; // 'placeId' | 'categoryId'
 // empty set means "all", so no selection still shows everything. Held here
 // rather than read off the DOM because a full render() (after adding an
 // expense, say) rebuilds the filter bar and would otherwise drop the picks.
-const expenseFilter = { places: new Set(), categories: new Set() };
+const expenseFilter = { places: new Set(), categories: new Set(), banks: new Set() };
 
 // ---------------- Pagination ----------------
 // One page-state slot per table; shared helpers slice the list and render a
@@ -184,7 +186,9 @@ const pagination = {
   banks: { page: 1, pageSize: 10 },
   bankDetail: { page: 1, pageSize: 10 },
   expenses: { page: 1, pageSize: 10 },
+  incomes: { page: 1, pageSize: 10 },
   assets: { page: 1, pageSize: 10 },
+  netWorthHistory: { page: 1, pageSize: 10 },
 };
 
 function paginateList(key, items) {
@@ -243,8 +247,12 @@ async function fetchLiveRate(currency) {
 
 const ICON_CHEVRON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
 
+const MS_ALL_LABEL = { places: 'All places', categories: 'All categories', banks: 'All banks' };
+const msItems = (key) =>
+  key === 'places' ? Storage.listPlaces() : key === 'banks' ? Storage.listBanks() : Storage.listExpenseCategories();
+
 function multiSelectLabel(key, items, selected) {
-  const allLabel = key === 'places' ? 'All places' : 'All categories';
+  const allLabel = MS_ALL_LABEL[key] || 'All';
   if (!selected.size) return allLabel;
   if (selected.size === 1) return items.find((i) => selected.has(i.id))?.name || allLabel;
   return `${selected.size} ${key}`;
@@ -269,7 +277,7 @@ function multiSelectHtml(key, items, selected) {
 function syncMultiSelect(ms) {
   const key = ms.dataset.ms;
   const selected = expenseFilter[key];
-  const items = key === 'places' ? Storage.listPlaces() : Storage.listExpenseCategories();
+  const items = msItems(key);
   $('.ms-label', ms).textContent = multiSelectLabel(key, items, selected);
   $('.ms-clear', ms).disabled = !selected.size;
   ms.classList.toggle('active', selected.size > 0);
@@ -398,7 +406,7 @@ function updateStorageModeFooter() {
 // bookmark — lands back on the exact page instead of resetting to the
 // dashboard; navigation always goes through the hash, never a bare render().
 
-const VALID_VIEWS = ['dashboard', 'transactions', 'profiles', 'banks', 'assets', 'expenses', 'export', 'settings'];
+const VALID_VIEWS = ['dashboard', 'transactions', 'profiles', 'banks', 'assets', 'incomes', 'expenses', 'export', 'settings', 'net-worth-history'];
 
 function setView(view) {
   if (location.hash.replace(/^#/, '') === view) {
@@ -420,6 +428,7 @@ function applyHash() {
   editingProfileId = null;
   editingBankId = null;
   editingExpenseId = null;
+  editingIncomeId = null;
   editingPlaceId = null;
   editingCategoryId = null;
   editingAssetId = null;
@@ -446,9 +455,11 @@ function render() {
   else if (currentView === 'profiles') main.innerHTML = renderProfiles();
   else if (currentView === 'banks') main.innerHTML = renderBanks();
   else if (currentView === 'assets') main.innerHTML = renderAssets();
+  else if (currentView === 'incomes') main.innerHTML = renderIncomes();
   else if (currentView === 'expenses') main.innerHTML = renderExpenses();
   else if (currentView === 'export') main.innerHTML = renderExport();
   else if (currentView === 'settings') main.innerHTML = renderSettings();
+  else if (currentView === 'net-worth-history') main.innerHTML = renderNetWorthHistory();
   attachViewHandlers();
 }
 
@@ -490,16 +501,20 @@ function renderDashboard() {
   const totalAssetsWorth = Storage.getTotalAssetsWorth();
   const netWorth = owedToMe + totalBankBalancePKR + totalAssetsWorth - iOwe;
   const thisMonth = todayISO().slice(0, 7);
+  const incomeThisMonth = Storage.listIncomes()
+    .filter((i) => i.date.slice(0, 7) === thisMonth)
+    .reduce((s, i) => s + incomePKR(i), 0);
   const expensesThisMonth = Storage.listExpenses()
     .filter((e) => e.date.slice(0, 7) === thisMonth)
     .reduce((s, e) => s + e.amount, 0);
+  const netThisMonth = incomeThisMonth - expensesThisMonth;
 
   return `
     <div class="view">
       <h2>Dashboard</h2>
       <p class="view-sub">Your money at a glance — banks, assets, loans and spending.</p>
 
-      <div class="net-worth-card" title="Owed to you + Bank balance (converted to PKR) + Assets worth − You owe">
+      <div class="net-worth-card" id="net-worth-card" role="button" tabindex="0" title="Owed to you + Bank balance (converted to PKR) + Assets worth − You owe. Click for daily history.">
         <div class="label">Net worth</div>
         <div class="value" title="${moneyWords(netWorth)}">${moneyWhole(netWorth)}</div>
       </div>
@@ -526,9 +541,111 @@ function renderDashboard() {
 
       <hr class="dash-divider">
 
+      <h3 class="dash-section-title">Income</h3>
+      <div class="summary-row">
+        <div class="summary-card green" data-nav="incomes" title="Total income logged so far this calendar month. Double-click to open Income."><div class="label">Income this month</div><div class="value" title="${moneyWords(incomeThisMonth)}">${moneyWhole(incomeThisMonth)}</div></div>
+        <div class="summary-card ${netThisMonth < -0.004 ? 'red' : 'green'}" data-nav="incomes" title="Income this month minus expenses this month (PKR). Double-click to open Income."><div class="label">Net this month</div><div class="value" title="${moneyWords(netThisMonth)}">${moneyWhole(netThisMonth)}</div></div>
+      </div>
+
+      <hr class="dash-divider">
+
       <h3 class="dash-section-title">Expense</h3>
       <div class="summary-row">
         <div class="summary-card red" data-nav="expenses" title="Total expenses logged so far this calendar month. Double-click to open Expenses."><div class="label">Expenses this month</div><div class="value" title="${moneyWords(expensesThisMonth)}">${moneyWhole(expensesThisMonth)}</div></div>
+      </div>
+    </div>`;
+}
+
+// ---------------- Net worth history ----------------
+// One point per calendar day, recorded automatically by storage.js on every
+// save (see snapshotNetWorth there) — there's no manual "log today's net
+// worth" step. A file with no history yet (either brand new, or written
+// before this feature existed) just hasn't accumulated points; it starts
+// filling in from the next save onward rather than backfilling the past.
+
+// A simple area/line chart. No width/height attributes on the <svg> itself —
+// CSS (.net-worth-chart svg) stretches it to the card's width while the
+// browser derives height from the viewBox aspect ratio, so the line and dots
+// scale uniformly instead of stretching into ellipses.
+function renderNetWorthChart(history) {
+  const W = 680, H = 200, PAD_T = 14, PAD_B = 14, PAD_X = 6;
+  const values = history.map((h) => h.value);
+  const min = Math.min(...values);
+  const max = Math.max(...values);
+  const range = max - min || Math.max(Math.abs(max), 1);
+  const innerW = W - PAD_X * 2;
+  const innerH = H - PAD_T - PAD_B;
+  const xAt = (i) => PAD_X + (history.length === 1 ? innerW / 2 : (i / (history.length - 1)) * innerW);
+  const yAt = (v) => PAD_T + innerH - ((v - min) / range) * innerH;
+
+  const pts = history.map((h, i) => ({ x: xAt(i), y: yAt(h.value), h }));
+  const linePath = pts.map((p, i) => `${i === 0 ? 'M' : 'L'}${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ');
+  const floorY = (PAD_T + innerH).toFixed(1);
+  const areaPath = `${linePath} L${pts[pts.length - 1].x.toFixed(1)},${floorY} L${pts[0].x.toFixed(1)},${floorY} Z`;
+  const dots = pts
+    .map((p) => `<circle cx="${p.x.toFixed(1)}" cy="${p.y.toFixed(1)}" r="3" fill="var(--primary)"><title>${formatDate(p.h.date)}: ${moneyWhole(p.h.value)}</title></circle>`)
+    .join('');
+
+  return `
+    <svg viewBox="0 0 ${W} ${H}" role="img" aria-label="Net worth over time">
+      <defs>
+        <linearGradient id="nwFill" x1="0" y1="0" x2="0" y2="1">
+          <stop offset="0%" stop-color="var(--primary)" stop-opacity="0.28"/>
+          <stop offset="100%" stop-color="var(--primary)" stop-opacity="0"/>
+        </linearGradient>
+      </defs>
+      <path d="${areaPath}" fill="url(#nwFill)" stroke="none"/>
+      <path d="${linePath}" fill="none" stroke="var(--primary)" stroke-width="2" stroke-linejoin="round" stroke-linecap="round"/>
+      ${dots}
+    </svg>`;
+}
+
+function renderNetWorthHistory() {
+  const history = Storage.listNetWorthHistory(); // ascending by date
+  const { pageItems, total, page, totalPages } = paginateList('netWorthHistory', [...history].reverse());
+
+  const rows = pageItems.length
+    ? pageItems
+        .map(
+          (h) => `
+        <tr>
+          <td>${formatDate(h.date)}</td>
+          <td title="${moneyWords(h.value)}">${moneyWhole(h.value)}</td>
+        </tr>`
+        )
+        .join('')
+    : `<tr><td colspan="2"><div class="empty-state">No history recorded yet.</div></td></tr>`;
+
+  let chartSection;
+  if (history.length >= 2) {
+    const first = history[0];
+    const latest = history[history.length - 1];
+    const change = latest.value - first.value;
+    const pct = first.value !== 0 ? (change / Math.abs(first.value)) * 100 : null;
+    const changeCls = change > 0.004 ? 'type-borrowed' : change < -0.004 ? 'type-lent' : '';
+    chartSection = `
+      <div class="card" style="margin-bottom:20px;">
+        <div class="net-worth-chart">${renderNetWorthChart(history)}</div>
+        <p class="view-sub" style="margin:12px 0 0;">Since ${formatDate(first.date)}: <strong class="${changeCls}">${change >= 0 ? '+' : ''}${moneyWhole(change)}${pct !== null ? ` (${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%)` : ''}</strong></p>
+      </div>`;
+  } else {
+    chartSection = `<div class="card" style="margin-bottom:20px;"><div class="empty-state">Tracking started today — come back tomorrow to see a trend line.</div></div>`;
+  }
+
+  return `
+    <div class="view">
+      <button class="btn btn-sm" id="btn-back-to-dashboard" style="margin-bottom:16px;">&larr; Dashboard</button>
+      <h2>Net worth history</h2>
+      <p class="view-sub">One value per day — the latest net worth recorded that day, going forward from when tracking started.</p>
+
+      ${chartSection}
+
+      <div class="card">
+        <table>
+          <thead><tr><th>Date</th><th>Net worth</th></tr></thead>
+          <tbody>${rows}</tbody>
+        </table>
+        <div id="netWorthHistory-pagination">${paginationBar('netWorthHistory', total, page, totalPages)}</div>
       </div>
     </div>`;
 }
@@ -685,6 +802,10 @@ function renderProfiles() {
 
 // ---------------- Banks ----------------
 
+function sortBanksByBalanceDesc(banks) {
+  return [...banks].sort((a, b) => Storage.convertToPKR(Storage.getBankBalance(b.id), b.currency) - Storage.convertToPKR(Storage.getBankBalance(a.id), a.currency));
+}
+
 function renderBankRow(b) {
   const bal = Storage.getBankBalance(b.id);
   // PKR rows get the usual lac/crore spellout; a foreign-currency row is more
@@ -708,7 +829,7 @@ function renderBanks() {
 
   const allBanks = Storage.listBanks();
   const editingBank = editingBankId ? allBanks.find((b) => b.id === editingBankId) : null;
-  const { pageItems: banks, total, page, totalPages } = paginateList('banks', allBanks);
+  const { pageItems: banks, total, page, totalPages } = paginateList('banks', sortBanksByBalanceDesc(allBanks));
   const rows = banks.length ? banks.map(renderBankRow).join('') : `<tr><td colspan="4"><div class="empty-state">No banks yet.</div></td></tr>`;
   const currencyTotals = Storage.getBalancesByCurrency();
 
@@ -829,15 +950,15 @@ function renderBankDetail(bankId) {
   const rows = entries.length
     ? entries
         .map((e) => {
-          const positive = ['deposit', 'transfer_in', 'loan_in'].includes(e.type);
+          const positive = ['deposit', 'transfer_in', 'loan_in', 'income_in'].includes(e.type);
           const colorCls = positive ? 'type-borrowed' : 'type-lent';
           return `
           <tr>
             <td>${formatDate(e.date)}</td>
             <td><span class="pill type-${e.type}">${BANK_TX_LABELS[e.type]}</span></td>
             <td class="${colorCls}">${positive ? '+' : '-'}${symbol}${money(e.amount)}</td>
-            <td>${esc(e.notes || '')}${e.linkedLoanTxId ? ' <em>(from loan entry)</em>' : e.linkedExpenseId ? ' <em>(from expense)</em>' : ''}</td>
-            <td style="white-space:nowrap;">${e.linkedLoanTxId || e.linkedExpenseId ? '' : `<button class="btn btn-sm btn-icon btn-danger" data-action="delete-bank-tx" data-id="${e.id}" title="Delete entry">${ICON_DELETE}</button>`}</td>
+            <td>${esc(e.notes || '')}${e.linkedLoanTxId ? ' <em>(from loan entry)</em>' : e.linkedExpenseId ? ' <em>(from expense)</em>' : e.linkedIncomeId ? ' <em>(from income)</em>' : ''}</td>
+            <td style="white-space:nowrap;">${e.linkedLoanTxId || e.linkedExpenseId || e.linkedIncomeId ? '' : `<button class="btn btn-sm btn-icon btn-danger" data-action="delete-bank-tx" data-id="${e.id}" title="Delete entry">${ICON_DELETE}</button>`}</td>
           </tr>`;
         })
         .join('')
@@ -896,6 +1017,135 @@ function renderBankDetail(bankId) {
           <tbody>${rows}</tbody>
         </table>
         <div id="bankDetail-pagination">${paginationBar('bankDetail', entryTotal, entryPage, entryTotalPages)}</div>
+      </div>
+    </div>`;
+}
+
+// ---------------- Income ----------------
+// Source is a free-text box backed by a saved list: pick a past source (chip or
+// the browser's dropdown) or type a new one, which Storage remembers on save.
+// An income is denominated in its account's currency (no account => PKR);
+// totals convert at the configured rates.
+function incomePKR(i) {
+  const bank = Storage.listBanks().find((b) => b.id === i.bankId);
+  return Storage.convertToPKR(i.amount, bank?.currency);
+}
+
+// Donut of the filtered incomes grouped by source, in PKR (other currencies
+// converted), mirroring the Expenses overview.
+function renderIncomeOverviewContent(filtered) {
+  const total = filtered.reduce((s, i) => s + incomePKR(i), 0);
+  const header = `<div class="overview-header"><div><h3 style="margin:0 0 4px;">Overview by source</h3><div class="overview-total">${money(total)}</div></div></div>`;
+  if (!filtered.length || total <= 0) return `${header}<div class="empty-state">No income in this range.</div>`;
+
+  let slices = [...filtered.reduce((map, i) => map.set(i.source, (map.get(i.source) || 0) + incomePKR(i)), new Map())]
+    .map(([name, amount]) => ({ name, amount }))
+    .sort((a, b) => b.amount - a.amount);
+  const MAX_SLICES = 7;
+  if (slices.length > MAX_SLICES) {
+    const other = slices.slice(MAX_SLICES).reduce((s, x) => s + x.amount, 0);
+    slices = [...slices.slice(0, MAX_SLICES), { name: 'Other', amount: other }];
+  }
+
+  const R = 60, STROKE = 24, C = 2 * Math.PI * R, GAP = 2;
+  const CENTER = R + STROKE / 2;
+  const BOX = CENTER * 2;
+  let offset = 0;
+  const paths = slices
+    .map((s, i) => {
+      const frac = s.amount / total;
+      const len = Math.max(frac * C - GAP, 0);
+      const dashoffset = -offset;
+      offset += frac * C;
+      return `<circle class="pie-slice" cx="${CENTER}" cy="${CENTER}" r="${R}" fill="none" stroke="var(--cat-${i + 1})" stroke-width="${STROKE}" stroke-dasharray="${len} ${C - len}" stroke-dashoffset="${dashoffset}"><title>${esc(s.name)}: ${money(s.amount)} (${(frac * 100).toFixed(1)}%)</title></circle>`;
+    })
+    .join('');
+  const legend =
+    slices.length > 1
+      ? `<div class="overview-legend">${slices
+          .map(
+            (s, i) => `
+        <div class="legend-row">
+          <span class="legend-swatch" style="background:var(--cat-${i + 1})"></span>
+          <span class="legend-name">${esc(s.name)}</span>
+          <span class="legend-value">${money(s.amount)} <span class="legend-pct">(${((s.amount / total) * 100).toFixed(1)}%)</span></span>
+        </div>`
+          )
+          .join('')}</div>`
+      : '';
+  return `
+    ${header}
+    <div class="overview-body">
+      <div class="overview-chart">
+        <svg viewBox="0 0 ${BOX} ${BOX}" width="${BOX}" height="${BOX}" role="img" aria-label="Income breakdown by source">
+          <circle cx="${CENTER}" cy="${CENTER}" r="${R}" fill="none" stroke="var(--border)" stroke-width="${STROKE}"></circle>
+          <g transform="rotate(-90 ${CENTER} ${CENTER})">${paths}</g>
+        </svg>
+      </div>
+      ${legend}
+    </div>`;
+}
+
+function renderIncomeRow(i, banks) {
+  const bank = banks.find((b) => b.id === i.bankId);
+  return `
+    <tr data-id="${i.id}">
+      <td>${formatDate(i.date)}</td>
+      <td>${esc(i.source)}</td>
+      <td class="type-borrowed">${CURRENCY_SYMBOLS[bank?.currency || 'PKR']} ${money(i.amount)}</td>
+      <td>${bank ? esc(bank.name) : '—'}</td>
+      <td>${esc(i.notes || '')}</td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-sm btn-icon" data-action="edit-income" data-id="${i.id}" title="Edit income">${ICON_EDIT}</button>
+        <button class="btn btn-sm btn-icon btn-danger" data-action="delete-income" data-id="${i.id}" title="Delete income">${ICON_DELETE}</button>
+      </td>
+    </tr>`;
+}
+
+function renderIncomes() {
+  const sources = Storage.listIncomeSources();
+  const allBanks = Storage.listBanks();
+  const editing = editingIncomeId ? Storage.listIncomes().find((i) => i.id === editingIncomeId) : null;
+  return `
+    <div class="view">
+      <h2>Income</h2>
+      <p class="view-sub">Money received — pick a saved source or type a new one, it's remembered automatically.</p>
+
+      <div class="card" style="margin-bottom:20px;">
+        <form id="income-form">
+          <div class="form-grid">
+            <div class="field"><label>Date</label><input type="date" name="date" required value="${editing ? editing.date : todayISO()}"></div>
+            <div class="field"><label>Amount</label><input type="number" name="amount" step="0.01" min="0.01" required placeholder="0.00" value="${editing ? editing.amount : ''}"></div>
+            <div class="field">
+              <label>Source</label>
+              <input type="text" name="source" list="income-source-list" required autocomplete="off" placeholder="e.g. Salary, Freelance" value="${editing ? esc(editing.source) : ''}">
+              <datalist id="income-source-list">${sources.map((s) => `<option value="${esc(s.name)}"></option>`).join('')}</datalist>
+              ${sources.length ? `<div class="source-chips">${sources.map((s) => `<button type="button" class="source-chip" data-source="${esc(s.name)}">${esc(s.name)}</button>`).join('')}</div>` : ''}
+            </div>
+            <div class="field"><label>Account</label><select name="bankId"><option value="">— None —</option>${allBanks.map((b) => `<option value="${b.id}" ${b.id === editing?.bankId ? 'selected' : ''}>${esc(b.name)} (${b.currency})</option>`).join('')}</select></div>
+            <div class="field" style="grid-column: 1 / -1;"><label>Notes</label><input type="text" name="notes" placeholder="Optional" value="${editing ? esc(editing.notes || '') : ''}"></div>
+          </div>
+          ${submitBtn(!!editing, 'Add income', false)}
+          ${editing ? '<button type="button" class="btn" id="btn-cancel-income-edit">Cancel</button>' : ''}
+        </form>
+      </div>
+
+      <div class="filters">
+        <input type="search" id="filter-income-search" placeholder="Search by source or notes...">
+        <select id="filter-income-source"><option value="">All sources</option>${sources.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('')}</select>
+        <input type="date" id="filter-income-from" title="From date" value="${firstOfMonthISO()}">
+        <input type="date" id="filter-income-to" title="To date" value="${todayISO()}">
+      </div>
+
+      <div class="card" id="income-overview" style="margin-bottom:20px;"></div>
+
+      <div class="card" style="margin-bottom:20px;">
+        <div id="income-total" class="view-sub" style="margin:0 0 12px;"></div>
+        <table>
+          <thead><tr><th>Date</th><th>Source</th><th>Amount</th><th>Account</th><th>Notes</th><th></th></tr></thead>
+          <tbody id="income-rows"></tbody>
+        </table>
+        <div id="income-pagination"></div>
       </div>
     </div>`;
 }
@@ -1058,6 +1308,7 @@ function renderExpenses() {
   // the set forever, silently matching nothing.
   expenseFilter.places.forEach((id) => places.some((p) => p.id === id) || expenseFilter.places.delete(id));
   expenseFilter.categories.forEach((id) => categories.some((c) => c.id === id) || expenseFilter.categories.delete(id));
+  expenseFilter.banks.forEach((id) => allBanks.some((b) => b.id === id) || expenseFilter.banks.delete(id));
 
   // Table rows and pagination are populated by applyExpenseFilters(), called
   // unconditionally right after this view attaches (see attachViewHandlers) —
@@ -1088,6 +1339,7 @@ function renderExpenses() {
         <input type="search" id="filter-expense-search" placeholder="Search by notes...">
         ${multiSelectHtml('places', places, expenseFilter.places)}
         ${multiSelectHtml('categories', categories, expenseFilter.categories)}
+        ${multiSelectHtml('banks', allBanks, expenseFilter.banks)}
         <input type="date" id="filter-date-from" title="From date" value="${firstOfMonthISO()}">
         <input type="date" id="filter-date-to" title="To date" value="${todayISO()}">
       </div>
@@ -1234,6 +1486,18 @@ function attachViewHandlers() {
     const card = e.target.closest('[data-nav]');
     if (card) setView(card.dataset.nav);
   });
+
+  // Single click (not the double-click idiom above) — this card isn't a
+  // shortcut to an existing tab, it opens a page that only exists behind it.
+  $('#net-worth-card')?.addEventListener('click', () => setView('net-worth-history'));
+  $('#net-worth-card')?.addEventListener('keydown', (e) => {
+    if (e.key === 'Enter' || e.key === ' ') {
+      e.preventDefault();
+      setView('net-worth-history');
+    }
+  });
+
+  $('#btn-back-to-dashboard')?.addEventListener('click', () => setView('dashboard'));
 
   $('.balance-grid')?.addEventListener('click', (e) => {
     const btn = e.target.closest('[data-action="remind-profile"]');
@@ -1423,7 +1687,7 @@ function attachViewHandlers() {
     if (resetPage) pagination.banks.page = 1;
     const q = bankSearch?.value.trim().toLowerCase();
     const filtered = Storage.listBanks().filter((b) => !q || b.name.toLowerCase().includes(q));
-    const { pageItems, total, page, totalPages } = paginateList('banks', filtered);
+    const { pageItems, total, page, totalPages } = paginateList('banks', sortBanksByBalanceDesc(filtered));
     const bankRows = $('#bank-rows');
     if (bankRows) bankRows.innerHTML = pageItems.length ? pageItems.map(renderBankRow).join('') : `<tr><td colspan="4"><div class="empty-state">No banks match.</div></td></tr>`;
     const bar = $('#bank-pagination');
@@ -1703,6 +1967,91 @@ function attachViewHandlers() {
     })
   );
 
+  const incomeForm = $('#income-form');
+  if (incomeForm) {
+    incomeForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const fd = new FormData(incomeForm);
+      const fields = {
+        date: fd.get('date'),
+        amount: fd.get('amount'),
+        source: fd.get('source'),
+        bankId: fd.get('bankId'),
+        notes: fd.get('notes'),
+      };
+      try {
+        if (editingIncomeId) {
+          await Storage.updateIncome(editingIncomeId, fields);
+          toast('Income updated.');
+        } else {
+          await Storage.addIncome(fields);
+          toast('Income added.');
+        }
+        editingIncomeId = null;
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    $$('.source-chip').forEach((chip) =>
+      chip.addEventListener('click', () => {
+        incomeForm.elements.source.value = chip.dataset.source;
+      })
+    );
+  }
+
+  $('#btn-cancel-income-edit')?.addEventListener('click', () => {
+    editingIncomeId = null;
+    render();
+  });
+
+  $('#income-rows')?.addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('[data-action="edit-income"]');
+    if (editBtn) {
+      editingIncomeId = editBtn.dataset.id;
+      render();
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-action="delete-income"]');
+    if (deleteBtn) {
+      if (!confirm('Delete this income?')) return;
+      await Storage.deleteIncome(deleteBtn.dataset.id);
+      toast('Income deleted.');
+      render();
+    }
+  });
+
+  const incomeSearch = $('#filter-income-search');
+  const incomeSourceSel = $('#filter-income-source');
+  const incomeFrom = $('#filter-income-from');
+  const incomeTo = $('#filter-income-to');
+  const applyIncomeFilters = (resetPage) => {
+    if (resetPage) pagination.incomes.page = 1;
+    const q = incomeSearch?.value.trim().toLowerCase();
+    const src = incomeSourceSel?.value;
+    const from = incomeFrom?.value;
+    const to = incomeTo?.value;
+    const banks = Storage.listBanks();
+    const filtered = Storage.listIncomes().filter((i) =>
+      (!q || i.source.toLowerCase().includes(q) || (i.notes || '').toLowerCase().includes(q)) &&
+      (!src || i.source === src) &&
+      (!from || i.date >= from) &&
+      (!to || i.date <= to)
+    );
+    const { pageItems, total, page, totalPages } = paginateList('incomes', filtered);
+    const rows = $('#income-rows');
+    if (rows) rows.innerHTML = pageItems.length ? pageItems.map((i) => renderIncomeRow(i, banks)).join('') : `<tr><td colspan="6"><div class="empty-state">No income matches.</div></td></tr>`;
+    const bar = $('#income-pagination');
+    if (bar) bar.innerHTML = paginationBar('incomes', total, page, totalPages);
+    const overview = $('#income-overview');
+    if (overview) overview.innerHTML = renderIncomeOverviewContent(filtered);
+    const totalEl = $('#income-total');
+    if (totalEl) totalEl.innerHTML = `Total in range: <strong>Rs ${money(filtered.reduce((s, i) => s + incomePKR(i), 0))}</strong> (other currencies converted)`;
+  };
+  incomeSearch?.addEventListener('input', () => applyIncomeFilters(true));
+  [incomeSourceSel, incomeFrom, incomeTo].forEach((el) => el?.addEventListener('change', () => applyIncomeFilters(true)));
+  if ($('#income-rows')) applyIncomeFilters();
+
   const expenseForm = $('#expense-form');
   if (expenseForm) {
     expenseForm.addEventListener('submit', async (e) => {
@@ -1772,9 +2121,10 @@ function attachViewHandlers() {
       // An empty set is "all" — otherwise it's an OR across the ticked boxes.
       const matchPlace = !expenseFilter.places.size || expenseFilter.places.has(ex.placeId);
       const matchCategory = !expenseFilter.categories.size || expenseFilter.categories.has(ex.categoryId);
+      const matchBank = !expenseFilter.banks.size || expenseFilter.banks.has(ex.bankId);
       const matchFrom = !from || ex.date >= from;
       const matchTo = !to || ex.date <= to;
-      return matchQ && matchPlace && matchCategory && matchFrom && matchTo;
+      return matchQ && matchPlace && matchCategory && matchBank && matchFrom && matchTo;
     });
     // Chart/total reflect the whole filtered set; the table shows one page of it.
     const { pageItems, total, page, totalPages } = paginateList('expenses', filtered);
@@ -1900,6 +2250,7 @@ function attachViewHandlers() {
     else if (key === 'banks') applyBankFilters();
     else if (key === 'assets') applyAssetFilters();
     else if (key === 'expenses') applyExpenseFilters();
+    else if (key === 'incomes') applyIncomeFilters();
     else render();
   };
 
@@ -1909,7 +2260,7 @@ function attachViewHandlers() {
   // Each wrapper below is recreated fresh whenever its view (re)renders —
   // for transactions/banks/expenses that also includes every live-filter
   // innerHTML swap, which is exactly what orphaned a directly-bound listener.
-  ['tx-pagination', 'profile-pagination', 'bank-pagination', 'bankDetail-pagination', 'asset-pagination', 'expense-pagination'].forEach((id) => {
+  ['tx-pagination', 'profile-pagination', 'bank-pagination', 'bankDetail-pagination', 'asset-pagination', 'expense-pagination', 'income-pagination', 'netWorthHistory-pagination'].forEach((id) => {
     const bar = $(`#${id}`);
     if (!bar) return;
     bar.addEventListener('change', (e) => {

@@ -19,7 +19,10 @@ const emptyData = () => ({
   places: [],
   expenseCategories: [],
   expenses: [],
+  incomes: [],
+  incomeSources: [],
   assets: [],
+  netWorthHistory: [],
   settings: { rates: { USD: 1, EUR: 1 } },
 });
 
@@ -36,7 +39,7 @@ function genId() {
 // from before multi-currency support (or a hand-edited import) may have no
 // `bank.currency` or `settings` at all.
 function coerceAmounts(data) {
-  for (const key of ['transactions', 'bankTransactions', 'expenses']) {
+  for (const key of ['transactions', 'bankTransactions', 'expenses', 'incomes']) {
     for (const item of data[key] || []) {
       if (item && typeof item.amount !== 'number') item.amount = Number(item.amount) || 0;
     }
@@ -47,6 +50,10 @@ function coerceAmounts(data) {
   }
   for (const bank of data.banks || []) {
     if (bank && !CURRENCIES.includes(bank.currency)) bank.currency = 'PKR';
+  }
+  if (!Array.isArray(data.netWorthHistory)) data.netWorthHistory = [];
+  for (const entry of data.netWorthHistory) {
+    if (entry && typeof entry.value !== 'number') entry.value = Number(entry.value) || 0;
   }
   // Merged rather than replaced outright: the caller's `{...emptyData(), ...parsed}`
   // spread is shallow, so a file that only customized one rate (or predates
@@ -151,7 +158,9 @@ function writeLocal(data) {
 async function init() {
   if (!supportsFS) {
     cache = readLocal();
-    if (reconcileLoanLinkedBankTx()) await persist();
+    const linked = reconcileLoanLinkedBankTx();
+    const snapped = snapshotNetWorth();
+    if (linked || snapped) await persist();
     return { connected: true, mode: 'local' };
   }
   try {
@@ -162,7 +171,9 @@ async function init() {
         fileHandle = handle;
         cache = await readHandle(handle);
         mode = 'fs';
-        if (reconcileLoanLinkedBankTx()) await persist();
+        const linked = reconcileLoanLinkedBankTx();
+        const snapped = snapshotNetWorth();
+        if (linked || snapped) await persist();
         return { connected: true, mode: 'fs' };
       }
       fileHandle = handle;
@@ -181,7 +192,9 @@ async function reconnect() {
   if (!(await ensurePermission(fileHandle))) throw new Error('Permission denied.');
   cache = await readHandle(fileHandle);
   mode = 'fs';
-  if (reconcileLoanLinkedBankTx()) await persist();
+  const linked = reconcileLoanLinkedBankTx();
+  const snapped = snapshotNetWorth();
+  if (linked || snapped) await persist();
   return cache;
 }
 
@@ -198,7 +211,9 @@ async function openExisting() {
   cache = await readHandle(handle);
   await idbSet(HANDLE_KEY, handle);
   mode = 'fs';
-  if (reconcileLoanLinkedBankTx()) await persist();
+  const linked = reconcileLoanLinkedBankTx();
+  const snapped = snapshotNetWorth();
+  if (linked || snapped) await persist();
   return cache;
 }
 
@@ -221,7 +236,40 @@ async function forget() {
   fileHandle = null;
 }
 
+// -- Net worth history --
+// One entry per calendar day (UTC, matching app.js's todayISO()), holding
+// whichever value was current as of the last write that day — not an
+// average, same "latest wins" rule the rest of the app uses for running
+// balances. Called from persist() so history builds itself on every save
+// with no separate recording step for callers to remember, and from the
+// load paths below so opening the app on a new day (before any edit) still
+// records that day's opening value.
+function computeNetWorthPKR() {
+  const balances = getAllBalances();
+  const owedToMe = balances.filter((b) => b.balance > 0).reduce((s, b) => s + b.balance, 0);
+  const iOwe = balances.filter((b) => b.balance < 0).reduce((s, b) => s + -b.balance, 0);
+  return owedToMe + getTotalBankBalancePKR() + getTotalAssetsWorth() - iOwe;
+}
+
+function snapshotNetWorth() {
+  const today = new Date().toISOString().slice(0, 10);
+  const value = computeNetWorthPKR();
+  const last = cache.netWorthHistory[cache.netWorthHistory.length - 1];
+  if (last && last.date === today) {
+    if (Math.abs(last.value - value) < 0.005) return false;
+    last.value = value;
+    return true;
+  }
+  cache.netWorthHistory.push({ date: today, value });
+  return true;
+}
+
+function listNetWorthHistory() {
+  return [...cache.netWorthHistory].sort((a, b) => a.date.localeCompare(b.date));
+}
+
 async function persist() {
+  snapshotNetWorth();
   if (mode === 'fs' && fileHandle) {
     await writeHandle(fileHandle, cache);
   } else {
@@ -358,7 +406,7 @@ function getTotalAssetsWorth() {
 // -- Bank ledger --
 // Positive => money in. Negative => money out.
 function bankDelta(type, amount) {
-  if (type === 'deposit' || type === 'transfer_in' || type === 'loan_in') return amount;
+  if (type === 'deposit' || type === 'transfer_in' || type === 'loan_in' || type === 'income_in') return amount;
   if (type === 'withdrawal' || type === 'transfer_out' || type === 'loan_out' || type === 'expense_out') return -amount;
   return 0;
 }
@@ -393,6 +441,7 @@ function addLinkedBankTx(loanTx) {
     linkedLoanTxId: loanTx.id,
     linkedTransferId: null,
     linkedExpenseId: null,
+    linkedIncomeId: null,
     createdAt: new Date().toISOString(),
   });
 }
@@ -415,6 +464,28 @@ function addLinkedBankTxForExpense(expense) {
     linkedLoanTxId: null,
     linkedTransferId: null,
     linkedExpenseId: expense.id,
+    createdAt: new Date().toISOString(),
+  });
+}
+
+function removeLinkedBankTxForIncome(incomeId) {
+  cache.bankTransactions = cache.bankTransactions.filter((bt) => bt.linkedIncomeId !== incomeId);
+}
+
+function addLinkedBankTxForIncome(income) {
+  if (!income.bankId) return;
+  if (!cache.banks.some((b) => b.id === income.bankId)) return;
+  cache.bankTransactions.push({
+    id: genId(),
+    bankId: income.bankId,
+    date: income.date,
+    type: 'income_in',
+    amount: income.amount,
+    notes: income.notes || '',
+    linkedLoanTxId: null,
+    linkedTransferId: null,
+    linkedExpenseId: null,
+    linkedIncomeId: income.id,
     createdAt: new Date().toISOString(),
   });
 }
@@ -477,6 +548,7 @@ async function addBankDeposit({ bankId, date, amount, notes }) {
     linkedLoanTxId: null,
     linkedTransferId: null,
     linkedExpenseId: null,
+    linkedIncomeId: null,
     createdAt: new Date().toISOString(),
   };
   cache.bankTransactions.push(entry);
@@ -495,6 +567,7 @@ async function addBankWithdrawal({ bankId, date, amount, notes }) {
     linkedLoanTxId: null,
     linkedTransferId: null,
     linkedExpenseId: null,
+    linkedIncomeId: null,
     createdAt: new Date().toISOString(),
   };
   cache.bankTransactions.push(entry);
@@ -514,8 +587,10 @@ async function transferFunds({ fromBankId, toBankId, date, amount, notes }) {
   const trimmedNotes = notes?.trim() || '';
   const amt = Number(amount);
   cache.bankTransactions.push(
-    { id: genId(), bankId: fromBankId, date, type: 'transfer_out', amount: amt, notes: trimmedNotes, linkedLoanTxId: null, linkedTransferId, linkedExpenseId: null, createdAt: new Date().toISOString() },
-    { id: genId(), bankId: toBankId, date, type: 'transfer_in', amount: amt, notes: trimmedNotes, linkedLoanTxId: null, linkedTransferId, linkedExpenseId: null, createdAt: new Date().toISOString() }
+    { id: genId(), bankId: fromBankId, date, type: 'transfer_out', amount: amt, notes: trimmedNotes, linkedLoanTxId: null, linkedTransferId, linkedExpenseId: null,
+    linkedIncomeId: null, createdAt: new Date().toISOString() },
+    { id: genId(), bankId: toBankId, date, type: 'transfer_in', amount: amt, notes: trimmedNotes, linkedLoanTxId: null, linkedTransferId, linkedExpenseId: null,
+    linkedIncomeId: null, createdAt: new Date().toISOString() }
   );
   await persist();
 }
@@ -525,6 +600,7 @@ async function deleteBankTransaction(id) {
   if (!entry) return;
   if (entry.linkedLoanTxId) throw new Error('This entry is linked to a loan — edit or delete it from the Loans tab.');
   if (entry.linkedExpenseId) throw new Error('This entry is linked to an expense — edit or delete it from the Expenses tab.');
+  if (entry.linkedIncomeId) throw new Error('This entry is linked to an income — edit or delete it from the Income tab.');
   if (entry.linkedTransferId) {
     cache.bankTransactions = cache.bankTransactions.filter((bt) => bt.linkedTransferId !== entry.linkedTransferId);
   } else {
@@ -644,6 +720,60 @@ async function updateExpense(id, { date, amount, placeId, categoryId, bankId, no
 async function deleteExpense(id) {
   cache.expenses = cache.expenses.filter((e) => e.id !== id);
   removeLinkedBankTxForExpense(id);
+  await persist();
+}
+
+// -- Income --
+// Sources ("Salary", "Freelance", ...) are free text, but every new name typed
+// into an income is remembered here so it shows up as a pick next time.
+function listIncomeSources() {
+  return [...cache.incomeSources].sort((a, b) => a.name.localeCompare(b.name));
+}
+
+function rememberIncomeSource(name) {
+  if (cache.incomeSources.some((s) => s.name.toLowerCase() === name.toLowerCase())) return;
+  cache.incomeSources.push({ id: genId(), name, createdAt: new Date().toISOString() });
+}
+
+async function deleteIncomeSource(id) {
+  // Past incomes keep their source text; this only drops it from the saved picks.
+  cache.incomeSources = cache.incomeSources.filter((s) => s.id !== id);
+  await persist();
+}
+
+function listIncomes() {
+  return [...cache.incomes].sort((a, b) => new Date(b.date) - new Date(a.date) || b.createdAt.localeCompare(a.createdAt));
+}
+
+function incomeFields({ date, amount, source, bankId, notes }) {
+  const name = (source || '').trim();
+  if (!name) throw new Error('Source is required.');
+  if (bankId && !cache.banks.some((b) => b.id === bankId)) throw new Error('Bank not found.');
+  rememberIncomeSource(name);
+  return { date, amount: Number(amount), source: name, bankId: bankId || null, notes: notes?.trim() || '' };
+}
+
+async function addIncome(fields) {
+  const income = { id: genId(), ...incomeFields(fields), createdAt: new Date().toISOString() };
+  cache.incomes.push(income);
+  addLinkedBankTxForIncome(income);
+  await persist();
+  return income;
+}
+
+async function updateIncome(id, fields) {
+  const income = cache.incomes.find((i) => i.id === id);
+  if (!income) throw new Error('Income not found');
+  Object.assign(income, incomeFields(fields));
+  removeLinkedBankTxForIncome(id);
+  addLinkedBankTxForIncome(income);
+  await persist();
+  return income;
+}
+
+async function deleteIncome(id) {
+  cache.incomes = cache.incomes.filter((i) => i.id !== id);
+  removeLinkedBankTxForIncome(id);
   await persist();
 }
 
@@ -788,12 +918,19 @@ window.Storage = {
   addExpense,
   updateExpense,
   deleteExpense,
+  listIncomeSources,
+  deleteIncomeSource,
+  listIncomes,
+  addIncome,
+  updateIncome,
+  deleteIncome,
   listTransactions,
   addTransaction,
   updateTransaction,
   deleteTransaction,
   getBalance,
   getAllBalances,
+  listNetWorthHistory,
   exportJSON,
   exportCSV,
   importJSON,
