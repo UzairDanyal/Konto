@@ -9,7 +9,7 @@ const HANDLE_KEY = 'dataFileHandle';
 const LOCAL_KEY = 'loan-app-data';
 
 // Fixed order — mirrored in app.js's currency dropdowns and per-currency cards.
-const CURRENCIES = ['USD', 'PKR', 'EUR'];
+const CURRENCIES = ['USD', 'PKR', 'EUR', 'IDR'];
 
 const emptyData = () => ({
   profiles: [],
@@ -23,7 +23,7 @@ const emptyData = () => ({
   incomeSources: [],
   assets: [],
   netWorthHistory: [],
-  settings: { rates: { USD: 1, EUR: 1 } },
+  settings: { rates: { USD: 1, EUR: 1, IDR: 1 } },
 });
 
 function genId() {
@@ -59,7 +59,7 @@ function coerceAmounts(data) {
   // spread is shallow, so a file that only customized one rate (or predates
   // `settings` entirely) would otherwise lose the other currency's default.
   const rates = data.settings?.rates || {};
-  data.settings = { rates: { USD: Number(rates.USD) || 1, EUR: Number(rates.EUR) || 1 } };
+  data.settings = { rates: { USD: Number(rates.USD) || 1, EUR: Number(rates.EUR) || 1, IDR: Number(rates.IDR) || 1 } };
   return data;
 }
 
@@ -322,6 +322,7 @@ async function updateSettings({ rates }) {
     rates: {
       USD: Number(rates?.USD) || 1,
       EUR: Number(rates?.EUR) || 1,
+      IDR: Number(rates?.IDR) || 1,
     },
   };
   await persist();

@@ -19,7 +19,7 @@ const BANK_TX_LABELS = {
 };
 
 // Display-only — the authoritative currency list/order is Storage.CURRENCIES.
-const CURRENCY_SYMBOLS = { USD: '$', PKR: 'Rs', EUR: '€' };
+const CURRENCY_SYMBOLS = { USD: '$', PKR: 'Rs', EUR: '€', IDR: 'Rp' };
 
 // Inline SVGs (no icon font/CDN) — stroke uses currentColor so they inherit
 // the button's text color in both themes automatically.
@@ -172,7 +172,12 @@ let expenseBreakdownBy = 'placeId'; // 'placeId' | 'categoryId'
 // empty set means "all", so no selection still shows everything. Held here
 // rather than read off the DOM because a full render() (after adding an
 // expense, say) rebuilds the filter bar and would otherwise drop the picks.
+const periodState = {
+  income: { mode: 'month', anchor: null, from: null, to: null },
+  expense: { mode: 'month', anchor: null, from: null, to: null },
+};
 const expenseFilter = { places: new Set(), categories: new Set(), banks: new Set() };
+const incomeFilter = { sources: new Set() };
 
 // ---------------- Pagination ----------------
 // One page-state slot per table; shared helpers slice the list and render a
@@ -247,9 +252,14 @@ async function fetchLiveRate(currency) {
 
 const ICON_CHEVRON = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>';
 
-const MS_ALL_LABEL = { places: 'All places', categories: 'All categories', banks: 'All banks' };
+const MS_ALL_LABEL = { places: 'All places', categories: 'All categories', banks: 'All banks', sources: 'All sources' };
 const msItems = (key) =>
-  key === 'places' ? Storage.listPlaces() : key === 'banks' ? Storage.listBanks() : Storage.listExpenseCategories();
+  key === 'places' ? Storage.listPlaces()
+  : key === 'banks' ? Storage.listBanks()
+  : key === 'sources' ? Storage.listIncomeSources()
+  : Storage.listExpenseCategories();
+// 'sources' belongs to the income view; the rest to the expense view.
+const msState = (key) => (key === 'sources' ? incomeFilter : expenseFilter)[key];
 
 function multiSelectLabel(key, items, selected) {
   const allLabel = MS_ALL_LABEL[key] || 'All';
@@ -276,7 +286,7 @@ function multiSelectHtml(key, items, selected) {
 
 function syncMultiSelect(ms) {
   const key = ms.dataset.ms;
-  const selected = expenseFilter[key];
+  const selected = msState(key);
   const items = msItems(key);
   $('.ms-label', ms).textContent = multiSelectLabel(key, items, selected);
   $('.ms-clear', ms).disabled = !selected.size;
@@ -1106,6 +1116,11 @@ function renderIncomes() {
   const sources = Storage.listIncomeSources();
   const allBanks = Storage.listBanks();
   const editing = editingIncomeId ? Storage.listIncomes().find((i) => i.id === editingIncomeId) : null;
+
+  // A source deleted while it was filtered on would otherwise sit in the set
+  // forever, silently matching nothing.
+  incomeFilter.sources.forEach((id) => sources.some((s) => s.id === id) || incomeFilter.sources.delete(id));
+
   return `
     <div class="view">
       <h2>Income</h2>
@@ -1132,9 +1147,8 @@ function renderIncomes() {
 
       <div class="filters">
         <input type="search" id="filter-income-search" placeholder="Search by source or notes...">
-        <select id="filter-income-source"><option value="">All sources</option>${sources.map((s) => `<option value="${esc(s.name)}">${esc(s.name)}</option>`).join('')}</select>
-        <input type="date" id="filter-income-from" title="From date" value="${firstOfMonthISO()}">
-        <input type="date" id="filter-income-to" title="To date" value="${todayISO()}">
+        ${multiSelectHtml('sources', sources, incomeFilter.sources)}
+        ${periodPickerHtml('income')}
       </div>
 
       <div class="card" id="income-overview" style="margin-bottom:20px;"></div>
@@ -1340,8 +1354,7 @@ function renderExpenses() {
         ${multiSelectHtml('places', places, expenseFilter.places)}
         ${multiSelectHtml('categories', categories, expenseFilter.categories)}
         ${multiSelectHtml('banks', allBanks, expenseFilter.banks)}
-        <input type="date" id="filter-date-from" title="From date" value="${firstOfMonthISO()}">
-        <input type="date" id="filter-date-to" title="To date" value="${todayISO()}">
+        ${periodPickerHtml('expense')}
       </div>
 
       <div class="card" id="expense-overview" style="margin-bottom:20px;"></div>
@@ -1421,11 +1434,12 @@ function renderSettings() {
 
       <div class="card" style="margin-bottom:20px;">
         <h3 style="margin-top:0;">Currency rates</h3>
-        <p class="connect-note" style="margin:0 0 12px;">How many PKR one unit of each currency is worth — used to convert USD/EUR bank balances into the Dashboard's PKR totals. PKR itself needs no rate.</p>
+        <p class="connect-note" style="margin:0 0 12px;">How many PKR one unit of each currency is worth — used to convert USD/EUR/IDR bank balances into the Dashboard's PKR totals. PKR itself needs no rate.</p>
         <form id="settings-rates-form">
           <div class="form-grid">
             <div class="field"><label>USD &rarr; PKR rate <span class="live-rate" id="live-rate-USD">(fetching live rate&hellip;)</span></label><input type="number" name="USD" step="0.01" min="0.01" required value="${rates.USD}"></div>
             <div class="field"><label>EUR &rarr; PKR rate <span class="live-rate" id="live-rate-EUR">(fetching live rate&hellip;)</span></label><input type="number" name="EUR" step="0.01" min="0.01" required value="${rates.EUR}"></div>
+            <div class="field"><label>IDR &rarr; PKR rate <span class="live-rate" id="live-rate-IDR">(fetching live rate&hellip;)</span></label><input type="number" name="IDR" step="0.0001" min="0.0001" required value="${rates.IDR}"></div>
           </div>
           <button class="btn btn-primary" type="submit" title="Save rates">${ICON_SAVE} Save rates</button>
         </form>
@@ -2022,19 +2036,19 @@ function attachViewHandlers() {
   });
 
   const incomeSearch = $('#filter-income-search');
-  const incomeSourceSel = $('#filter-income-source');
-  const incomeFrom = $('#filter-income-from');
-  const incomeTo = $('#filter-income-to');
   const applyIncomeFilters = (resetPage) => {
     if (resetPage) pagination.incomes.page = 1;
     const q = incomeSearch?.value.trim().toLowerCase();
-    const src = incomeSourceSel?.value;
-    const from = incomeFrom?.value;
-    const to = incomeTo?.value;
+    // Incomes store the source as typed text, so match by (case-insensitive) name.
+    // An empty set is "all" — otherwise it's an OR across the ticked boxes.
+    const srcNames = new Set(
+      Storage.listIncomeSources().filter((s) => incomeFilter.sources.has(s.id)).map((s) => s.name.toLowerCase())
+    );
+    const { from, to } = periodRange(periodState.income);
     const banks = Storage.listBanks();
     const filtered = Storage.listIncomes().filter((i) =>
       (!q || i.source.toLowerCase().includes(q) || (i.notes || '').toLowerCase().includes(q)) &&
-      (!src || i.source === src) &&
+      (!srcNames.size || srcNames.has(i.source.toLowerCase())) &&
       (!from || i.date >= from) &&
       (!to || i.date <= to)
     );
@@ -2049,7 +2063,7 @@ function attachViewHandlers() {
     if (totalEl) totalEl.innerHTML = `Total in range: <strong>Rs ${money(filtered.reduce((s, i) => s + incomePKR(i), 0))}</strong> (other currencies converted)`;
   };
   incomeSearch?.addEventListener('input', () => applyIncomeFilters(true));
-  [incomeSourceSel, incomeFrom, incomeTo].forEach((el) => el?.addEventListener('change', () => applyIncomeFilters(true)));
+  bindPeriodPicker('income', () => applyIncomeFilters(true));
   if ($('#income-rows')) applyIncomeFilters();
 
   const expenseForm = $('#expense-form');
@@ -2106,13 +2120,10 @@ function attachViewHandlers() {
   });
 
   const expenseSearch = $('#filter-expense-search');
-  const filterDateFrom = $('#filter-date-from');
-  const filterDateTo = $('#filter-date-to');
   const applyExpenseFilters = (resetPage) => {
     if (resetPage) pagination.expenses.page = 1;
     const q = expenseSearch?.value.trim().toLowerCase();
-    const from = filterDateFrom?.value;
-    const to = filterDateTo?.value;
+    const { from, to } = periodRange(periodState.expense);
     const places = Storage.listPlaces();
     const categories = Storage.listExpenseCategories();
     const banks = Storage.listBanks();
@@ -2136,13 +2147,13 @@ function attachViewHandlers() {
     if (overview) overview.innerHTML = renderExpenseOverviewContent(filtered);
   };
   expenseSearch?.addEventListener('input', () => applyExpenseFilters(true));
-  filterDateFrom?.addEventListener('change', () => applyExpenseFilters(true));
-  filterDateTo?.addEventListener('change', () => applyExpenseFilters(true));
+  bindPeriodPicker('expense', () => applyExpenseFilters(true));
 
   // Each .multiselect is rebuilt by render(), so its listeners go with it — only
   // the document-level outside-click/Escape pair (bound once at init) persists.
   $$('.multiselect').forEach((ms) => {
-    const selected = expenseFilter[ms.dataset.ms];
+    const selected = msState(ms.dataset.ms);
+    const applyFilters = ms.dataset.ms === 'sources' ? applyIncomeFilters : applyExpenseFilters;
     const panel = $('.ms-panel', ms);
     const toggle = $('.ms-toggle', ms);
     toggle.addEventListener('click', () => {
@@ -2158,13 +2169,13 @@ function attachViewHandlers() {
       if (cb.checked) selected.add(cb.value);
       else selected.delete(cb.value);
       syncMultiSelect(ms);
-      applyExpenseFilters(true);
+      applyFilters(true);
     });
     $('.ms-clear', ms).addEventListener('click', () => {
       selected.clear();
       $$('input[type="checkbox"]', panel).forEach((cb) => (cb.checked = false));
       syncMultiSelect(ms);
-      applyExpenseFilters(true);
+      applyFilters(true);
     });
   });
 
@@ -2185,7 +2196,7 @@ function attachViewHandlers() {
     e.preventDefault();
     const fd = new FormData(settingsRatesForm);
     try {
-      await Storage.updateSettings({ rates: { USD: fd.get('USD'), EUR: fd.get('EUR') } });
+      await Storage.updateSettings({ rates: { USD: fd.get('USD'), EUR: fd.get('EUR'), IDR: fd.get('IDR') } });
       toast('Currency rates updated.');
       render();
     } catch (err) {
@@ -2195,7 +2206,7 @@ function attachViewHandlers() {
 
   // Fires once per Settings visit, purely to populate the reference labels —
   // never touches the saved rate or the input values themselves.
-  for (const currency of ['USD', 'EUR']) {
+  for (const currency of ['USD', 'EUR', 'IDR']) {
     const label = $(`#live-rate-${currency}`);
     if (!label) continue;
     fetchLiveRate(currency).then((rate) => {
@@ -2294,6 +2305,98 @@ function downloadFile(filename, content, type) {
 
 function esc(str) {
   return String(str).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+// ---------------- Period picker (week / month stepper + custom range) ----------------
+
+function isoLocal(d) {
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`;
+}
+function parseISO(iso) {
+  const [y, m, d] = iso.split('-').map(Number);
+  return new Date(y, m - 1, d);
+}
+
+// Resolves the picker's current [from, to]. Week/month derive from the anchor
+// date; a hand-picked range (mode 'custom') is stored as-is.
+function periodRange(st) {
+  if (!st.anchor) st.anchor = isoLocal(new Date());
+  if (st.mode === 'custom' && st.from && st.to) return { from: st.from, to: st.to };
+  const a = parseISO(st.anchor);
+  return {
+    from: isoLocal(new Date(a.getFullYear(), a.getMonth(), 1)),
+    to: isoLocal(new Date(a.getFullYear(), a.getMonth() + 1, 0)),
+  };
+}
+
+function periodLabel(st) {
+  const { from, to } = periodRange(st);
+  const f = parseISO(from), t = parseISO(to);
+  if (st.mode === 'month') return f.toLocaleDateString('en-GB', { month: 'long', year: 'numeric' });
+  const fmt = (d, y) => d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', ...(y ? { year: 'numeric' } : {}) });
+  return `${fmt(f, f.getFullYear() !== t.getFullYear())} – ${fmt(t, true)}`;
+}
+
+function periodPickerHtml(key) {
+  const st = periodState[key];
+  const { from, to } = periodRange(st);
+  return `
+    <div class="period-picker" data-pp="${key}">
+      <button type="button" class="pp-step" data-step="-1" aria-label="Previous">‹</button>
+      <button type="button" class="pp-label" aria-haspopup="true" aria-expanded="false">${esc(periodLabel(st))}</button>
+      <button type="button" class="pp-step" data-step="1" aria-label="Next">›</button>
+      <div class="pp-panel" hidden>
+        <div class="pp-range">
+          <label>From<input type="date" class="pp-from" value="${from}"></label>
+          <label>To<input type="date" class="pp-to" value="${to}"></label>
+        </div>
+      </div>
+    </div>`;
+}
+
+function bindPeriodPicker(key, onChange) {
+  const root = $(`.period-picker[data-pp="${key}"]`);
+  if (!root) return;
+  const st = periodState[key];
+  const panel = $('.pp-panel', root);
+  const label = $('.pp-label', root);
+  const fromEl = $('.pp-from', root);
+  const toEl = $('.pp-to', root);
+  const refresh = () => {
+    const { from, to } = periodRange(st);
+    label.textContent = periodLabel(st);
+    fromEl.value = from;
+    toEl.value = to;
+    onChange();
+  };
+  $$('.pp-step', root).forEach((b) => b.addEventListener('click', () => {
+    const dir = Number(b.dataset.step);
+    // Stepping from a custom range continues in month mode from its start.
+    if (st.mode === 'custom') { st.anchor = periodRange(st).from; st.mode = 'month'; }
+    const a = parseISO(st.anchor);
+    a.setDate(1);
+    a.setMonth(a.getMonth() + dir);
+    st.anchor = isoLocal(a);
+    refresh();
+  }));
+  label.addEventListener('click', () => {
+    panel.hidden = !panel.hidden;
+    label.setAttribute('aria-expanded', String(!panel.hidden));
+  });
+  const onRange = () => {
+    if (!fromEl.value || !toEl.value) return;
+    let f = fromEl.value, t = toEl.value;
+    if (f > t) [f, t] = [t, f];
+    st.mode = 'custom';
+    st.from = f; st.to = t; st.anchor = f;
+    refresh();
+  };
+  fromEl.addEventListener('change', onRange);
+  toEl.addEventListener('change', onRange);
+  document.addEventListener('click', (e) => {
+    if (!root.isConnected) return;
+    if (!root.contains(e.target)) { panel.hidden = true; label.setAttribute('aria-expanded', 'false'); }
+  });
 }
 
 function todayISO() {
