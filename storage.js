@@ -23,7 +23,7 @@ const emptyData = () => ({
   incomeSources: [],
   assets: [],
   netWorthHistory: [],
-  settings: { rates: { USD: 1, EUR: 1, IDR: 1 } },
+  settings: { rates: { USD: 1, EUR: 1, IDR: 1 }, target: 0 },
 });
 
 function genId() {
@@ -59,7 +59,10 @@ function coerceAmounts(data) {
   // spread is shallow, so a file that only customized one rate (or predates
   // `settings` entirely) would otherwise lose the other currency's default.
   const rates = data.settings?.rates || {};
-  data.settings = { rates: { USD: Number(rates.USD) || 1, EUR: Number(rates.EUR) || 1, IDR: Number(rates.IDR) || 1 } };
+  data.settings = {
+    rates: { USD: Number(rates.USD) || 1, EUR: Number(rates.EUR) || 1, IDR: Number(rates.IDR) || 1 },
+    target: Number(data.settings?.target) || 0,
+  };
   return data;
 }
 
@@ -317,13 +320,19 @@ function getSettings() {
   return cache.settings;
 }
 
-async function updateSettings({ rates }) {
+async function updateSettings({ rates, target }) {
+  const current = cache.settings || {};
   cache.settings = {
-    rates: {
-      USD: Number(rates?.USD) || 1,
-      EUR: Number(rates?.EUR) || 1,
-      IDR: Number(rates?.IDR) || 1,
-    },
+    // Each form saves only its own fields, so keep whatever the caller left
+    // out: the rates form must not wipe the target, and vice versa.
+    rates: rates === undefined
+      ? { ...current.rates }
+      : {
+          USD: Number(rates?.USD) || 1,
+          EUR: Number(rates?.EUR) || 1,
+          IDR: Number(rates?.IDR) || 1,
+        },
+    target: target === undefined ? (Number(current.target) || 0) : (Number(target) || 0),
   };
   await persist();
   return cache.settings;

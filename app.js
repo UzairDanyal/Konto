@@ -114,6 +114,19 @@ const moneyWhole = (n) => {
   return `${n <= -0.5 ? '-' : ''}${abs}`;
 };
 
+// Value in millions, e.g. 72,000,000 -> "72", 72,500,000 -> "72.5". The unit
+// word ("million") is rendered separately so it can be styled smaller.
+// Used where the raw figure is too long to read at a glance (IDR totals).
+const moneyMillions = (n) => {
+  const m = n / 1_000_000;
+  return (Math.round(m * 10) / 10).toLocaleString(undefined, { maximumFractionDigits: 1 });
+};
+
+// Currency-aware amount: PKR and IDR are shown whole (their sub-unit is noise,
+// so the trailing ".00" just clutters the figure); other currencies keep paise.
+const moneyCur = (n, currency) =>
+  currency === 'PKR' || currency === 'IDR' ? moneyWhole(n) : money(n);
+
 // Indian/Pakistani numbering (lac, crore) spelled out — used as a hover
 // tooltip on dashboard figures since the grouped digits alone are hard to
 // eyeball at a glance (e.g. is 4,800,000 forty-eight lac or four crore?).
@@ -510,6 +523,10 @@ function renderDashboard() {
   const totalBankBalancePKR = Storage.getTotalBankBalancePKR();
   const totalAssetsWorth = Storage.getTotalAssetsWorth();
   const netWorth = owedToMe + totalBankBalancePKR + totalAssetsWorth - iOwe;
+  const { target } = Storage.getSettings();
+  // Only judge against a target once one is set (> 0). Red means net worth is
+  // short of it; green (the default) means it's met or no target is set.
+  const belowTarget = target > 0 && netWorth < target;
   const thisMonth = todayISO().slice(0, 7);
   const incomeThisMonth = Storage.listIncomes()
     .filter((i) => i.date.slice(0, 7) === thisMonth)
@@ -524,9 +541,10 @@ function renderDashboard() {
       <h2>Dashboard</h2>
       <p class="view-sub">Your money at a glance — banks, assets, loans and spending.</p>
 
-      <div class="net-worth-card" id="net-worth-card" role="button" tabindex="0" title="Owed to you + Bank balance (converted to PKR) + Assets worth − You owe. Click for daily history.">
+      <div class="net-worth-card ${belowTarget ? 'below-target' : ''}" id="net-worth-card" role="button" tabindex="0" title="Owed to you + Bank balance (converted to PKR) + Assets worth − You owe.${target > 0 ? ` Target: ${moneyWhole(target)} — ${belowTarget ? 'below target' : 'on or above target'}.` : ''} Click for daily history.">
         <div class="label">Net worth</div>
         <div class="value" title="${moneyWords(netWorth)}">${moneyWhole(netWorth)}</div>
+        ${target > 0 ? `<div class="net-worth-target">${belowTarget ? `${moneyWhole(target - netWorth)} to go to target ${moneyWhole(target)}` : `+${moneyWhole(netWorth - target)} above target ${moneyWhole(target)}`}</div>` : ''}
       </div>
 
       <h3 class="dash-section-title">Bank</h3>
@@ -825,7 +843,7 @@ function renderBankRow(b) {
     <tr data-id="${b.id}">
       <td>${esc(b.name)}</td>
       <td><span class="pill currency">${b.currency}</span></td>
-      <td class="${bal > 0.004 ? 'type-borrowed' : bal < -0.004 ? 'type-lent' : ''}" title="${balTitle}">${CURRENCY_SYMBOLS[b.currency]} ${money(bal)}</td>
+      <td class="${bal > 0.004 ? 'type-borrowed' : bal < -0.004 ? 'type-lent' : ''}" title="${balTitle}">${CURRENCY_SYMBOLS[b.currency]} ${moneyCur(bal, b.currency)}</td>
       <td style="white-space:nowrap;">
         <button class="btn btn-sm btn-icon" data-action="view-bank" data-id="${b.id}" title="View history">${ICON_HISTORY}</button>
         <button class="btn btn-sm btn-icon" data-action="edit-bank" data-id="${b.id}" title="Edit bank">${ICON_EDIT}</button>
@@ -856,7 +874,7 @@ function renderBanks() {
                   ({ currency, total }) => `
                 <div class="summary-card">
                   <div class="label">${currency} total</div>
-                  <div class="value" title="${moneyWords(total)}">${CURRENCY_SYMBOLS[currency]} ${moneyWhole(total)}</div>
+                  <div class="value" title="${CURRENCY_SYMBOLS.PKR} ${moneyWhole(Storage.convertToPKR(total, currency))} in PKR">${CURRENCY_SYMBOLS[currency]} ${currency === 'IDR' ? `${moneyMillions(total)}<span class="unit-million">million</span>` : moneyWhole(total)}</div>
                 </div>`
                 )
                 .join('')}
@@ -966,7 +984,7 @@ function renderBankDetail(bankId) {
           <tr>
             <td>${formatDate(e.date)}</td>
             <td><span class="pill type-${e.type}">${BANK_TX_LABELS[e.type]}</span></td>
-            <td class="${colorCls}">${positive ? '+' : '-'}${symbol}${money(e.amount)}</td>
+            <td class="${colorCls}"${bank.currency === 'IDR' ? ` title="${symbol} ${moneyMillions(e.amount)} million"` : ''}>${positive ? '+' : '-'}${symbol}${moneyCur(e.amount, bank.currency)}</td>
             <td>${esc(e.notes || '')}${e.linkedLoanTxId ? ' <em>(from loan entry)</em>' : e.linkedExpenseId ? ' <em>(from expense)</em>' : e.linkedIncomeId ? ' <em>(from income)</em>' : ''}</td>
             <td style="white-space:nowrap;">${e.linkedLoanTxId || e.linkedExpenseId || e.linkedIncomeId ? '' : `<button class="btn btn-sm btn-icon btn-danger" data-action="delete-bank-tx" data-id="${e.id}" title="Delete entry">${ICON_DELETE}</button>`}</td>
           </tr>`;
@@ -978,7 +996,7 @@ function renderBankDetail(bankId) {
     <div class="view">
       <button class="btn btn-sm" id="btn-back-to-banks" style="margin-bottom:16px;">&larr; All banks</button>
       <h2>${esc(bank.name)} <span class="pill currency">${bank.currency}</span></h2>
-      <p class="view-sub">Balance: <strong>${symbol} ${money(balance)}</strong></p>
+      <p class="view-sub">Balance: <strong>${symbol} ${moneyCur(balance, bank.currency)}</strong></p>
 
       <div class="summary-row" style="margin-bottom:20px;">
         <div class="card" style="flex:1; min-width:220px;">
@@ -1425,7 +1443,7 @@ function renderExport() {
 function renderSettings() {
   const mode = Storage.getMode();
   const fileName = Storage.getFileName?.();
-  const { rates } = Storage.getSettings();
+  const { rates, target } = Storage.getSettings();
 
   return `
     <div class="view">
@@ -1442,6 +1460,15 @@ function renderSettings() {
             <div class="field"><label>IDR &rarr; PKR rate <span class="live-rate" id="live-rate-IDR">(fetching live rate&hellip;)</span></label><input type="number" name="IDR" step="0.0001" min="0.0001" required value="${rates.IDR}"></div>
           </div>
           <button class="btn btn-primary" type="submit" title="Save rates">${ICON_SAVE} Save rates</button>
+        </form>
+      </div>
+
+      <div class="card" style="margin-bottom:20px;">
+        <h3 style="margin-top:0;">Net worth target</h3>
+        <p class="connect-note" style="margin:0 0 12px;">The net worth you're aiming for (in PKR). The Dashboard's Net worth card turns green once you reach it and red while you're below. Leave it at 0 to turn the target off.</p>
+        <form id="settings-target-form">
+          <div class="field"><label>Target (PKR)</label><input type="number" name="target" step="1" min="0" value="${target}"></div>
+          <button class="btn btn-primary" type="submit" title="Save target">${ICON_SAVE} Save target</button>
         </form>
       </div>
 
@@ -2198,6 +2225,19 @@ function attachViewHandlers() {
     try {
       await Storage.updateSettings({ rates: { USD: fd.get('USD'), EUR: fd.get('EUR'), IDR: fd.get('IDR') } });
       toast('Currency rates updated.');
+      render();
+    } catch (err) {
+      toast(err.message, true);
+    }
+  });
+
+  const settingsTargetForm = $('#settings-target-form');
+  settingsTargetForm?.addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const fd = new FormData(settingsTargetForm);
+    try {
+      await Storage.updateSettings({ target: fd.get('target') });
+      toast('Net worth target updated.');
       render();
     } catch (err) {
       toast(err.message, true);

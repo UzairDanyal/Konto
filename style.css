@@ -229,6 +229,7 @@ input:focus, select:focus, textarea:focus {
 .summary-card[data-nav]:hover { border-color: var(--primary); transform: translateY(-2px); }
 .summary-card .label { font-size: 12px; color: var(--text-muted); margin-bottom: 6px; }
 .summary-card .value { font-size: 24px; font-weight: 700; }
+.summary-card .value .unit-million { font-size: 13px; font-weight: 600; color: var(--text-muted); margin-left: 4px; }
 .summary-card.green .value { color: var(--green); }
 .summary-card.red .value { color: var(--red); }
 
@@ -273,6 +274,10 @@ input:focus, select:focus, textarea:focus {
 .net-worth-card:hover { transform: translateY(-2px); }
 .net-worth-card .label { font-size: 13px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.04em; color: rgba(255,255,255,0.85); margin-bottom: 8px; }
 .net-worth-card .value { font-size: 34px; font-weight: 800; color: #fff; }
+.net-worth-card .net-worth-target { margin-top: 8px; font-size: 13px; font-weight: 600; color: rgba(255,255,255,0.9); }
+/* Below the set target: swap the teal gradient for red. Green (the default
+   teal) means target met or no target set. */
+.net-worth-card.below-target { background: linear-gradient(135deg, var(--red), #b91c1c); }
 
 .net-worth-chart svg { width: 100%; height: auto; display: block; }
 
