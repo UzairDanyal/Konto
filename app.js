@@ -29,6 +29,7 @@ const ICON_HISTORY = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none
 const ICON_ADD = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>';
 const ICON_SAVE = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="20 6 9 17 4 12"/></svg>';
 const ICON_REMIND = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 11.5a8.38 8.38 0 0 1-.9 3.8 8.5 8.5 0 0 1-7.6 4.7 8.38 8.38 0 0 1-3.8-.9L3 21l1.9-5.7a8.38 8.38 0 0 1-.9-3.8 8.5 8.5 0 0 1 4.7-7.6 8.38 8.38 0 0 1 3.8-.9h.5a8.48 8.48 0 0 1 8 8v.5z"/></svg>';
+const ICON_REFRESH = '<svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="23 4 23 10 17 10"/><polyline points="1 20 1 14 7 14"/><path d="M3.51 9a9 9 0 0 1 14.85-3.36L23 10M1 14l4.64 4.36A9 9 0 0 0 20.49 15"/></svg>';
 
 // Pakistani-style local numbers ("0300-1234567") need the country code for a
 // wa.me link; a number that already has one (or is some other country's,
@@ -177,6 +178,7 @@ let viewingBankId = null;
 let editingAssetId = null;
 let editingExpenseId = null;
 let editingIncomeId = null;
+let editingSwapId = null;
 let editingPlaceId = null;
 let editingCategoryId = null;
 let expenseBreakdownBy = 'placeId'; // 'placeId' | 'categoryId'
@@ -205,6 +207,7 @@ const pagination = {
   bankDetail: { page: 1, pageSize: 10 },
   expenses: { page: 1, pageSize: 10 },
   incomes: { page: 1, pageSize: 10 },
+  swaps: { page: 1, pageSize: 10 },
   assets: { page: 1, pageSize: 10 },
   netWorthHistory: { page: 1, pageSize: 10 },
 };
@@ -254,6 +257,30 @@ async function fetchLiveRate(currency) {
     if (!res.ok) return null;
     const data = await res.json();
     return typeof data?.rates?.PKR === 'number' ? data.rates.PKR : null;
+  } catch {
+    return null;
+  }
+}
+
+// Generic form of the above: current market rate for any from→to pair (how
+// many `to` units one `from` unit buys), via the same free no-key endpoint.
+// Used by the Swaps form to auto-fill the "Google rate that day" fields. The
+// endpoint only serves the latest rate, not a historical one, so for a
+// back-dated swap this is an approximation the owner can overwrite. Returns
+// null on any failure (offline, unknown currency), so callers fall back to
+// manual entry silently.
+async function fetchFxRate(from, to) {
+  if (!from || !to) return null;
+  if (from === to) return 1;
+  try {
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 6000);
+    const res = await fetch(`https://open.er-api.com/v6/latest/${encodeURIComponent(from)}`, { signal: controller.signal });
+    clearTimeout(timer);
+    if (!res.ok) return null;
+    const data = await res.json();
+    const r = data?.rates?.[to];
+    return typeof r === 'number' ? r : null;
   } catch {
     return null;
   }
@@ -429,7 +456,7 @@ function updateStorageModeFooter() {
 // bookmark — lands back on the exact page instead of resetting to the
 // dashboard; navigation always goes through the hash, never a bare render().
 
-const VALID_VIEWS = ['dashboard', 'transactions', 'profiles', 'banks', 'assets', 'incomes', 'expenses', 'export', 'settings', 'net-worth-history'];
+const VALID_VIEWS = ['dashboard', 'transactions', 'profiles', 'banks', 'assets', 'incomes', 'expenses', 'swaps', 'export', 'settings', 'net-worth-history'];
 
 function setView(view) {
   if (location.hash.replace(/^#/, '') === view) {
@@ -452,6 +479,7 @@ function applyHash() {
   editingBankId = null;
   editingExpenseId = null;
   editingIncomeId = null;
+  editingSwapId = null;
   editingPlaceId = null;
   editingCategoryId = null;
   editingAssetId = null;
@@ -480,6 +508,7 @@ function render() {
   else if (currentView === 'assets') main.innerHTML = renderAssets();
   else if (currentView === 'incomes') main.innerHTML = renderIncomes();
   else if (currentView === 'expenses') main.innerHTML = renderExpenses();
+  else if (currentView === 'swaps') main.innerHTML = renderSwaps();
   else if (currentView === 'export') main.innerHTML = renderExport();
   else if (currentView === 'settings') main.innerHTML = renderSettings();
   else if (currentView === 'net-worth-history') main.innerHTML = renderNetWorthHistory();
@@ -973,6 +1002,17 @@ function renderBankDetail(bankId) {
   const otherBanks = Storage.listBanks().filter((b) => b.id !== bankId && b.currency === bank.currency);
   const toBankOptions = optionsHtml(otherBanks);
   const allEntries = Storage.listBankTransactions(bankId);
+  // Running balance *after* each entry. listBankTransactions is newest-first, so
+  // we walk it oldest-first (bottom up) to accumulate, keying by id — this stays
+  // correct across pagination, where a page shows only a slice of the ledger.
+  const balanceAfter = {};
+  let running = 0;
+  for (let i = allEntries.length - 1; i >= 0; i--) {
+    const e = allEntries[i];
+    const isPositive = ['deposit', 'transfer_in', 'loan_in', 'income_in'].includes(e.type);
+    running += isPositive ? e.amount : -e.amount;
+    balanceAfter[e.id] = running;
+  }
   const { pageItems: entries, total: entryTotal, page: entryPage, totalPages: entryTotalPages } = paginateList('bankDetail', allEntries);
 
   const rows = entries.length
@@ -980,17 +1020,20 @@ function renderBankDetail(bankId) {
         .map((e) => {
           const positive = ['deposit', 'transfer_in', 'loan_in', 'income_in'].includes(e.type);
           const colorCls = positive ? 'type-borrowed' : 'type-lent';
+          const bal = balanceAfter[e.id];
+          const balStr = `${bal < 0 ? '-' : ''}${symbol}${moneyCur(Math.abs(bal), bank.currency)}`;
           return `
           <tr>
             <td>${formatDate(e.date)}</td>
             <td><span class="pill type-${e.type}">${BANK_TX_LABELS[e.type]}</span></td>
             <td class="${colorCls}"${bank.currency === 'IDR' ? ` title="${symbol} ${moneyMillions(e.amount)} million"` : ''}>${positive ? '+' : '-'}${symbol}${moneyCur(e.amount, bank.currency)}</td>
+            <td style="white-space:nowrap; font-weight:600;"${bank.currency === 'IDR' ? ` title="${symbol} ${moneyMillions(bal)} million"` : ''}>${balStr}</td>
             <td>${esc(e.notes || '')}${e.linkedLoanTxId ? ' <em>(from loan entry)</em>' : e.linkedExpenseId ? ' <em>(from expense)</em>' : e.linkedIncomeId ? ' <em>(from income)</em>' : ''}</td>
             <td style="white-space:nowrap;">${e.linkedLoanTxId || e.linkedExpenseId || e.linkedIncomeId ? '' : `<button class="btn btn-sm btn-icon btn-danger" data-action="delete-bank-tx" data-id="${e.id}" title="Delete entry">${ICON_DELETE}</button>`}</td>
           </tr>`;
         })
         .join('')
-    : `<tr><td colspan="5"><div class="empty-state">No activity yet.</div></td></tr>`;
+    : `<tr><td colspan="6"><div class="empty-state">No activity yet.</div></td></tr>`;
 
   return `
     <div class="view">
@@ -1041,7 +1084,7 @@ function renderBankDetail(bankId) {
 
       <div class="card">
         <table>
-          <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Notes</th><th></th></tr></thead>
+          <thead><tr><th>Date</th><th>Type</th><th>Amount</th><th>Balance</th><th>Notes</th><th></th></tr></thead>
           <tbody>${rows}</tbody>
         </table>
         <div id="bankDetail-pagination">${paginationBar('bankDetail', entryTotal, entryPage, entryTotalPages)}</div>
@@ -1178,6 +1221,217 @@ function renderIncomes() {
           <tbody id="income-rows"></tbody>
         </table>
         <div id="income-pagination"></div>
+      </div>
+    </div>`;
+}
+
+// ---------------- Currency swaps ----------------
+// Informal cross-border exchange: a friend sends you money from abroad (it
+// lands as IDR at their app's rate) and you repay them locally in PKR. This
+// module records each leg and works out the real rate you got vs the market.
+
+// Amounts: IDR/PKR figures are whole in practice and their sub-units are
+// noise, so drop ".00" when the number is already whole; keep decimals (e.g.
+// a 100.50 EUR transfer) otherwise.
+const swapAmt = (n) => (Number.isInteger(n) ? n.toLocaleString() : money(n));
+// Rates can be large (EUR→IDR ~17,000) or small (IDR/PKR ~0.0x), so show up
+// to 4 decimals without padding trailing zeros.
+const swapRate = (n) => n.toLocaleString(undefined, { maximumFractionDigits: 4 });
+
+// Everything the table/summary derive from one stored swap. Null wherever an
+// input is missing or zero, so callers render "—" instead of NaN/Infinity.
+//   eff      received per 1 paid   (e.g. IDR per PKR) — the rate you really got
+//   effInv   paid per 1 received   (the inverse, for the tooltip)
+//   vsMarket how eff compares to the Google paid→received rate that day (+%)
+//   impliedReceived  sentAmount × their app rate (what their app implies)
+//   appVsGoogle      their app rate vs the Google sent→received rate (+%)
+function swapDerived(s) {
+  const eff = s.paidAmount > 0 && s.receivedAmount > 0 ? s.receivedAmount / s.paidAmount : null;
+  const effInv = eff ? s.paidAmount / s.receivedAmount : null;
+  const vsMarket = eff != null && s.googlePaidRate > 0 ? (eff / s.googlePaidRate - 1) * 100 : null;
+  const impliedReceived = s.sentAmount > 0 && s.appRate > 0 ? s.sentAmount * s.appRate : null;
+  const appVsGoogle = s.appRate > 0 && s.googleDirectRate > 0 ? (s.appRate / s.googleDirectRate - 1) * 100 : null;
+  return { eff, effInv, vsMarket, impliedReceived, appVsGoogle };
+}
+
+// Signed percentage badge. For both rates we track, a higher number is better
+// for you (more received per unit), so positive = green by default.
+function deltaBadge(pct, goodWhenPositive = true) {
+  if (pct == null) return '<span class="cur-code">—</span>';
+  const good = goodWhenPositive ? pct >= 0 : pct <= 0;
+  return `<span class="rate-delta ${good ? 'pos' : 'neg'}">${pct > 0 ? '+' : ''}${pct.toFixed(1)}%</span>`;
+}
+
+function renderSwapRow(s) {
+  const d = swapDerived(s);
+  const effCell = d.eff != null
+    ? `<span title="1 ${esc(s.receivedCurrency)} = ${swapRate(d.effInv)} ${esc(s.paidCurrency)}  (1,000 ${esc(s.receivedCurrency)} = ${swapRate(d.effInv * 1000)} ${esc(s.paidCurrency)})">${swapRate(d.eff)} <span class="cur-code">${esc(s.receivedCurrency)}/${esc(s.paidCurrency)}</span></span>`
+    : '<span class="cur-code">—</span>';
+  const appLine = s.appRate > 0
+    ? `<div class="cur-code" title="Their app's rate: 1 ${esc(s.sentCurrency || '?')} = ${swapRate(s.appRate)} ${esc(s.receivedCurrency)}${d.appVsGoogle != null ? `  ·  vs Google ${d.appVsGoogle > 0 ? '+' : ''}${d.appVsGoogle.toFixed(1)}%` : ''}">@ ${swapRate(s.appRate)}</div>`
+    : '';
+  return `
+    <tr data-id="${s.id}">
+      <td>${formatDate(s.date)}</td>
+      <td>${esc(s.sender)}</td>
+      <td>${swapAmt(s.sentAmount)} <span class="cur-code">${esc(s.sentCurrency || '?')}</span>${appLine}</td>
+      <td class="type-borrowed">${swapAmt(s.receivedAmount)} <span class="cur-code">${esc(s.receivedCurrency)}</span></td>
+      <td class="type-lent">${swapAmt(s.paidAmount)} <span class="cur-code">${esc(s.paidCurrency)}</span></td>
+      <td>${effCell}</td>
+      <td title="Your effective rate vs the Google ${esc(s.paidCurrency)}→${esc(s.receivedCurrency)} rate that day. Green = you got more ${esc(s.receivedCurrency)} per ${esc(s.paidCurrency)} than the market.">${deltaBadge(d.vsMarket)}</td>
+      <td>${esc(s.notes || '')}</td>
+      <td style="white-space:nowrap;">
+        <button class="btn btn-sm btn-icon" data-action="edit-swap" data-id="${s.id}" title="Edit swap">${ICON_EDIT}</button>
+        <button class="btn btn-sm btn-icon btn-danger" data-action="delete-swap" data-id="${s.id}" title="Delete swap">${ICON_DELETE}</button>
+      </td>
+    </tr>`;
+}
+
+// One summary card per paid→received currency pair (you'll usually have just
+// PKR→IDR). Shows totals and the blended effective rate across every swap in
+// the pair, plus the average margin vs market where Google rates were entered.
+function renderSwapSummary(filtered) {
+  if (!filtered.length) return `<div class="empty-state">No swaps yet — add one above to see the rates you're getting.</div>`;
+  const groups = new Map();
+  for (const s of filtered) {
+    const key = `${s.paidCurrency}→${s.receivedCurrency}`;
+    const g = groups.get(key) || { paidCur: s.paidCurrency, recvCur: s.receivedCurrency, count: 0, totalPaid: 0, totalReceived: 0, mktSum: 0, mktCount: 0 };
+    g.count++;
+    g.totalPaid += s.paidAmount;
+    g.totalReceived += s.receivedAmount;
+    const vsMarket = swapDerived(s).vsMarket;
+    if (vsMarket != null) { g.mktSum += vsMarket; g.mktCount++; }
+    groups.set(key, g);
+  }
+  const cards = [...groups.values()].map((g) => {
+    const blended = g.totalPaid > 0 ? g.totalReceived / g.totalPaid : null;
+    const avgMkt = g.mktCount ? g.mktSum / g.mktCount : null;
+    return `
+      <div class="summary-card">
+        <div class="label">${esc(g.paidCur)} → ${esc(g.recvCur)} · ${g.count} swap${g.count === 1 ? '' : 's'}</div>
+        <div class="value">${blended != null ? swapRate(blended) : '—'}<span class="unit-million">${esc(g.recvCur)}/${esc(g.paidCur)}</span></div>
+        <div class="swap-summary-detail">Paid <strong>${swapAmt(g.totalPaid)} ${esc(g.paidCur)}</strong> · received <strong>${swapAmt(g.totalReceived)} ${esc(g.recvCur)}</strong>${avgMkt != null ? ` · avg vs Google ${deltaBadge(avgMkt)}` : ''}</div>
+      </div>`;
+  }).join('');
+  return `<div class="summary-row">${cards}</div>`;
+}
+
+// Fills the swap form's two "Google rate that day" fields from current market
+// rates. `force` (the ↻ button) refetches both, overwriting what's there; a
+// quiet auto-trigger (form open, or a currency field changed) only fills the
+// legs still blank, so it never stomps a rate the owner typed or saved. Reads
+// the live form each call, so it works regardless of re-renders.
+async function swapAutoFetch(force) {
+  const form = $('#swap-form');
+  if (!form) return;
+  const el = form.elements;
+  const upper = (v) => (v || '').trim().toUpperCase();
+  const sent = upper(el.sentCurrency.value);
+  const recv = upper(el.receivedCurrency.value) || 'IDR';
+  const paid = upper(el.paidCurrency.value) || 'PKR';
+  const status = $('#fx-status');
+  const btn = $('#btn-fetch-fx');
+
+  const wantDirect = !!sent && (force || !el.googleDirectRate.value);
+  const wantPaid = force || !el.googlePaidRate.value;
+  if (!wantDirect && !wantPaid) return;
+
+  if (btn) btn.disabled = true;
+  if (status) status.textContent = 'Fetching current rates…';
+  try {
+    const [direct, paidRate] = await Promise.all([
+      wantDirect ? fetchFxRate(sent, recv) : Promise.resolve(undefined),
+      wantPaid ? fetchFxRate(paid, recv) : Promise.resolve(undefined),
+    ]);
+    const parts = [];
+    if (direct != null) { el.googleDirectRate.value = Number(direct.toFixed(6)); parts.push(`1 ${sent} = ${swapRate(direct)} ${recv}`); }
+    if (paidRate != null) { el.googlePaidRate.value = Number(paidRate.toFixed(6)); parts.push(`1 ${paid} = ${swapRate(paidRate)} ${recv}`); }
+    if (status) {
+      const someFailed = (wantDirect && direct == null) || (wantPaid && paidRate == null);
+      status.textContent = parts.length
+        ? `Current market: ${parts.join('  ·  ')}${someFailed ? ' · some unavailable' : ''}`
+        : 'Rates unavailable right now — enter them manually.';
+    }
+  } catch {
+    if (status) status.textContent = 'Rates unavailable right now — enter them manually.';
+  } finally {
+    if (btn) btn.disabled = false;
+  }
+}
+
+function renderSwaps() {
+  const senders = Storage.listSwapSenders();
+  const editing = editingSwapId ? Storage.listSwaps().find((s) => s.id === editingSwapId) : null;
+  // Blank out a stored 0 so the field shows its placeholder, not "0".
+  const num = (field) => (editing && editing[field] ? editing[field] : '');
+  const CUR_SUGGESTIONS = ['IDR', 'PKR', 'EUR', 'USD', 'GBP', 'AED', 'SAR', 'MYR', 'SGD'];
+
+  return `
+    <div class="view">
+      <h2>Swaps</h2>
+      <p class="view-sub">Cross-border money swaps. A friend sends you money from abroad (it lands as IDR at their app's rate) and you repay them locally in PKR. Records each leg and works out the real exchange rate you got versus the market that day.</p>
+
+      <div class="card" style="margin-bottom:20px;">
+        <form id="swap-form">
+          <div class="form-grid">
+            <div class="field"><label>Date</label><input type="date" name="date" required value="${editing ? editing.date : todayISO()}"></div>
+            <div class="field">
+              <label>Sender</label>
+              <input type="text" name="sender" list="swap-sender-list" required autocomplete="off" placeholder="e.g. Haris" value="${editing ? esc(editing.sender) : ''}">
+              <datalist id="swap-sender-list">${senders.map((n) => `<option value="${esc(n)}"></option>`).join('')}</datalist>
+              ${senders.length ? `<div class="source-chips">${senders.map((n) => `<button type="button" class="source-chip" data-sender="${esc(n)}">${esc(n)}</button>`).join('')}</div>` : ''}
+            </div>
+          </div>
+
+          <div class="form-section-label">They sent</div>
+          <div class="form-grid">
+            <div class="field"><label>Amount sent</label><input type="number" name="sentAmount" step="any" min="0" placeholder="0.00" value="${num('sentAmount')}"></div>
+            <div class="field"><label>Currency sent</label><input type="text" name="sentCurrency" list="swap-cur-list" autocomplete="off" placeholder="EUR" style="text-transform:uppercase;" value="${editing ? esc(editing.sentCurrency) : ''}"></div>
+            <div class="field"><label>Their app rate <span class="cur-code">1 sent = ? received</span></label><input type="number" name="appRate" step="any" min="0" placeholder="e.g. 17000" value="${num('appRate')}"></div>
+            <div class="field"><label>Google rate that day <span class="cur-code">1 sent = ? received</span></label><input type="number" name="googleDirectRate" step="any" min="0" placeholder="market rate" value="${num('googleDirectRate')}"></div>
+          </div>
+
+          <div class="form-section-label">You received</div>
+          <div class="form-grid">
+            <div class="field"><label>Amount received</label><input type="number" name="receivedAmount" step="any" min="0" placeholder="0" value="${num('receivedAmount')}"></div>
+            <div class="field"><label>Currency received</label><input type="text" name="receivedCurrency" list="swap-cur-list" autocomplete="off" placeholder="IDR" style="text-transform:uppercase;" value="${editing ? esc(editing.receivedCurrency) : 'IDR'}"></div>
+          </div>
+
+          <div class="form-section-label">You paid (repaid locally)</div>
+          <div class="form-grid">
+            <div class="field"><label>Amount paid</label><input type="number" name="paidAmount" step="any" min="0" placeholder="0" value="${num('paidAmount')}"></div>
+            <div class="field"><label>Currency paid</label><input type="text" name="paidCurrency" list="swap-cur-list" autocomplete="off" placeholder="PKR" style="text-transform:uppercase;" value="${editing ? esc(editing.paidCurrency) : 'PKR'}"></div>
+            <div class="field"><label>Google rate that day <span class="cur-code">1 paid = ? received</span></label><input type="number" name="googlePaidRate" step="any" min="0" placeholder="market paid→received" value="${num('googlePaidRate')}"></div>
+          </div>
+
+          <div class="fx-fetch-row">
+            <button type="button" class="btn btn-sm" id="btn-fetch-fx">${ICON_REFRESH} Fetch Google rates</button>
+            <span class="cur-code" id="fx-status">Auto-fills the two market rates above from the current exchange rate for the currencies entered.</span>
+          </div>
+
+          <div class="form-grid">
+            <div class="field" style="grid-column:1 / -1;"><label>Notes</label><input type="text" name="notes" placeholder="Optional" value="${editing ? esc(editing.notes || '') : ''}"></div>
+          </div>
+
+          <datalist id="swap-cur-list">${CUR_SUGGESTIONS.map((c) => `<option value="${c}"></option>`).join('')}</datalist>
+          ${submitBtn(!!editing, 'Add swap', false)}
+          ${editing ? '<button type="button" class="btn" id="btn-cancel-swap-edit">Cancel</button>' : ''}
+        </form>
+      </div>
+
+      <div class="filters">
+        <input type="search" id="filter-swap-search" placeholder="Search by sender or notes...">
+      </div>
+
+      <div class="card" id="swap-summary" style="margin-bottom:20px;"></div>
+
+      <div class="card" style="margin-bottom:20px;">
+        <div id="swap-total" class="view-sub" style="margin:0 0 12px;"></div>
+        <table>
+          <thead><tr><th>Date</th><th>Sender</th><th>They sent</th><th>You received</th><th>You paid</th><th>Effective</th><th>vs Google</th><th>Notes</th><th></th></tr></thead>
+          <tbody id="swap-rows"></tbody>
+        </table>
+        <div id="swap-pagination"></div>
       </div>
     </div>`;
 }
@@ -2093,6 +2347,82 @@ function attachViewHandlers() {
   bindPeriodPicker('income', () => applyIncomeFilters(true));
   if ($('#income-rows')) applyIncomeFilters();
 
+  const swapForm = $('#swap-form');
+  if (swapForm) {
+    swapForm.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      // Field names on the form match swapFields()'s argument names exactly,
+      // so the raw FormData entries can be passed straight through.
+      const fields = Object.fromEntries(new FormData(swapForm).entries());
+      try {
+        if (editingSwapId) {
+          await Storage.updateSwap(editingSwapId, fields);
+          toast('Swap updated.');
+        } else {
+          await Storage.addSwap(fields);
+          toast('Swap added.');
+        }
+        editingSwapId = null;
+        render();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    });
+    $$('.source-chip[data-sender]').forEach((chip) =>
+      chip.addEventListener('click', () => { swapForm.elements.sender.value = chip.dataset.sender; })
+    );
+    // ↻ refetches both market rates; changing any currency quietly fills the
+    // legs still blank. On a fresh (non-edit) form, fetch once on open so the
+    // common PKR→IDR rate is there without a click — same idea as Settings
+    // pulling live reference rates when it loads.
+    $('#btn-fetch-fx')?.addEventListener('click', () => swapAutoFetch(true));
+    ['sentCurrency', 'receivedCurrency', 'paidCurrency'].forEach((n) =>
+      swapForm.elements[n]?.addEventListener('change', () => swapAutoFetch(false))
+    );
+    if (!editingSwapId) swapAutoFetch(false);
+  }
+
+  $('#btn-cancel-swap-edit')?.addEventListener('click', () => {
+    editingSwapId = null;
+    render();
+  });
+
+  $('#swap-rows')?.addEventListener('click', async (e) => {
+    const editBtn = e.target.closest('[data-action="edit-swap"]');
+    if (editBtn) {
+      editingSwapId = editBtn.dataset.id;
+      render();
+      return;
+    }
+    const deleteBtn = e.target.closest('[data-action="delete-swap"]');
+    if (deleteBtn) {
+      if (!confirm('Delete this swap?')) return;
+      await Storage.deleteSwap(deleteBtn.dataset.id);
+      toast('Swap deleted.');
+      render();
+    }
+  });
+
+  const swapSearch = $('#filter-swap-search');
+  const applySwapFilters = (resetPage) => {
+    if (resetPage) pagination.swaps.page = 1;
+    const q = swapSearch?.value.trim().toLowerCase();
+    const filtered = Storage.listSwaps().filter((s) =>
+      !q || s.sender.toLowerCase().includes(q) || (s.notes || '').toLowerCase().includes(q)
+    );
+    const { pageItems, total, page, totalPages } = paginateList('swaps', filtered);
+    const rows = $('#swap-rows');
+    if (rows) rows.innerHTML = pageItems.length ? pageItems.map(renderSwapRow).join('') : `<tr><td colspan="9"><div class="empty-state">No swaps match.</div></td></tr>`;
+    const bar = $('#swap-pagination');
+    if (bar) bar.innerHTML = paginationBar('swaps', total, page, totalPages);
+    const summary = $('#swap-summary');
+    if (summary) summary.innerHTML = renderSwapSummary(filtered);
+    const totalEl = $('#swap-total');
+    if (totalEl) totalEl.textContent = `${filtered.length} swap${filtered.length === 1 ? '' : 's'}${q ? ' (filtered)' : ''}`;
+  };
+  swapSearch?.addEventListener('input', () => applySwapFilters(true));
+  if ($('#swap-rows')) applySwapFilters();
+
   const expenseForm = $('#expense-form');
   if (expenseForm) {
     expenseForm.addEventListener('submit', async (e) => {
@@ -2302,6 +2632,7 @@ function attachViewHandlers() {
     else if (key === 'assets') applyAssetFilters();
     else if (key === 'expenses') applyExpenseFilters();
     else if (key === 'incomes') applyIncomeFilters();
+    else if (key === 'swaps') applySwapFilters();
     else render();
   };
 
@@ -2311,7 +2642,7 @@ function attachViewHandlers() {
   // Each wrapper below is recreated fresh whenever its view (re)renders —
   // for transactions/banks/expenses that also includes every live-filter
   // innerHTML swap, which is exactly what orphaned a directly-bound listener.
-  ['tx-pagination', 'profile-pagination', 'bank-pagination', 'bankDetail-pagination', 'asset-pagination', 'expense-pagination', 'income-pagination', 'netWorthHistory-pagination'].forEach((id) => {
+  ['tx-pagination', 'profile-pagination', 'bank-pagination', 'bankDetail-pagination', 'asset-pagination', 'expense-pagination', 'income-pagination', 'swap-pagination', 'netWorthHistory-pagination'].forEach((id) => {
     const bar = $(`#${id}`);
     if (!bar) return;
     bar.addEventListener('change', (e) => {

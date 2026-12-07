@@ -21,6 +21,7 @@ const emptyData = () => ({
   expenses: [],
   incomes: [],
   incomeSources: [],
+  swaps: [],
   assets: [],
   netWorthHistory: [],
   settings: { rates: { USD: 1, EUR: 1, IDR: 1 }, target: 0 },
@@ -47,6 +48,11 @@ function coerceAmounts(data) {
   for (const item of data.assets || []) {
     if (item && typeof item.worth !== 'number') item.worth = Number(item.worth) || 0;
     if (item && typeof item.notes !== 'string') item.notes = item.notes ? String(item.notes) : '';
+  }
+  for (const s of data.swaps || []) {
+    for (const f of ['sentAmount', 'appRate', 'receivedAmount', 'paidAmount', 'googleDirectRate', 'googlePaidRate']) {
+      if (s && typeof s[f] !== 'number') s[f] = Number(s[f]) || 0;
+    }
   }
   for (const bank of data.banks || []) {
     if (bank && !CURRENCIES.includes(bank.currency)) bank.currency = 'PKR';
@@ -787,6 +793,75 @@ async function deleteIncome(id) {
   await persist();
 }
 
+// -- Currency swaps --
+// A standalone ledger for informal cross-border exchanges: a friend abroad
+// sends you money in one currency (e.g. a EUR transfer that lands as IDR at
+// their app's rate), and you repay them locally in another (PKR to their
+// family here). Each record keeps what was sent, received and paid, plus the
+// market ("Google") rates that day, so the UI can show the effective rate you
+// actually got and how it compared to the market. Deliberately NOT linked to
+// banks or net worth — it's a rate log, not part of your balances — so unlike
+// loans/expenses/incomes it spins off no bank-ledger entries.
+function listSwaps() {
+  return [...cache.swaps].sort((a, b) => new Date(b.date) - new Date(a.date) || b.createdAt.localeCompare(a.createdAt));
+}
+
+// Distinct sender names seen so far, so the form can offer them as picks.
+// Derived from the swaps themselves rather than a separate stored list (as
+// income sources are) — there's no "manage senders" screen to keep in sync.
+function listSwapSenders() {
+  const seen = new Map();
+  for (const s of cache.swaps) {
+    const name = (s.sender || '').trim();
+    if (name && !seen.has(name.toLowerCase())) seen.set(name.toLowerCase(), name);
+  }
+  return [...seen.values()].sort((a, b) => a.localeCompare(b));
+}
+
+// Currencies here are free-form (any 3-letter code the sender's app uses), not
+// limited to CURRENCIES like bank accounts are — the whole point is handling
+// whatever currency a friend happens to send from. Received/paid default to
+// the common case (IDR received, PKR repaid) when left blank.
+function swapFields({ date, sender, sentAmount, sentCurrency, appRate, receivedAmount, receivedCurrency, paidAmount, paidCurrency, googleDirectRate, googlePaidRate, notes }) {
+  const name = (sender || '').trim();
+  if (!name) throw new Error('Sender is required.');
+  const cur = (c, fallback) => (c || '').trim().toUpperCase() || fallback;
+  return {
+    date,
+    sender: name,
+    sentAmount: Number(sentAmount) || 0,
+    sentCurrency: cur(sentCurrency, ''),
+    appRate: Number(appRate) || 0,
+    receivedAmount: Number(receivedAmount) || 0,
+    receivedCurrency: cur(receivedCurrency, 'IDR'),
+    paidAmount: Number(paidAmount) || 0,
+    paidCurrency: cur(paidCurrency, 'PKR'),
+    googleDirectRate: Number(googleDirectRate) || 0,
+    googlePaidRate: Number(googlePaidRate) || 0,
+    notes: (notes || '').trim(),
+  };
+}
+
+async function addSwap(fields) {
+  const swap = { id: genId(), ...swapFields(fields), createdAt: new Date().toISOString() };
+  cache.swaps.push(swap);
+  await persist();
+  return swap;
+}
+
+async function updateSwap(id, fields) {
+  const swap = cache.swaps.find((s) => s.id === id);
+  if (!swap) throw new Error('Swap not found');
+  Object.assign(swap, swapFields(fields));
+  await persist();
+  return swap;
+}
+
+async function deleteSwap(id) {
+  cache.swaps = cache.swaps.filter((s) => s.id !== id);
+  await persist();
+}
+
 // -- Transactions --
 function listTransactions() {
   return [...cache.transactions].sort((a, b) => new Date(b.date) - new Date(a.date) || b.createdAt.localeCompare(a.createdAt));
@@ -934,6 +1009,11 @@ window.Storage = {
   addIncome,
   updateIncome,
   deleteIncome,
+  listSwaps,
+  listSwapSenders,
+  addSwap,
+  updateSwap,
+  deleteSwap,
   listTransactions,
   addTransaction,
   updateTransaction,

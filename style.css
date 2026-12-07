@@ -582,6 +582,17 @@ tfoot .total-value { color: var(--primary); font-size: 15px; font-weight: 700; }
 .source-chip { border: 1px solid var(--border); background: transparent; color: inherit; border-radius: 999px; padding: 2px 10px; font-size: 12px; cursor: pointer; }
 .source-chip:hover { border-color: var(--green); color: var(--green); }
 
+/* Swaps module: a muted currency-code / hint suffix, a green/red rate-delta
+   percentage, and the small-caps dividers that group the swap form's legs. */
+.cur-code { color: var(--text-muted); font-size: 11px; font-weight: 500; }
+.rate-delta { font-weight: 600; white-space: nowrap; }
+.rate-delta.pos { color: var(--green); }
+.rate-delta.neg { color: var(--red); }
+.form-section-label { font-size: 11px; font-weight: 700; color: var(--text-muted); text-transform: uppercase; letter-spacing: 0.05em; margin: 16px 0 8px; }
+.swap-summary-detail { font-size: 12px; color: var(--text-muted); margin-top: 6px; }
+.fx-fetch-row { display: flex; align-items: center; gap: 12px; flex-wrap: wrap; margin: 4px 0 4px; }
+.fx-fetch-row #fx-status { flex: 1; min-width: 160px; }
+
 /* Period picker: ‹ label › stepper with a week/month + custom range popover */
 .period-picker { position: relative; display: inline-flex; align-items: stretch; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; }
 .period-picker button { font: inherit; color: inherit; background: none; border: 0; cursor: pointer; padding: 0 12px; }
